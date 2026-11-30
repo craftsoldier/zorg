@@ -18,11 +18,12 @@ use zcash_primitives::transaction::TxId;
 use zcash_protocol::{PoolType, ShieldedPool};
 
 use crate::{
-    db::{open_wallet_raw_conn_with_timeout, with_wallet_db_write_lock, READ_DB_BUSY_TIMEOUT},
+    db::{
+        open_wallet_db, open_wallet_raw_conn_with_timeout, with_wallet_db_write_lock,
+        READ_DB_BUSY_TIMEOUT,
+    },
     network::WalletNetwork,
 };
-
-use super::open_wallet_db;
 
 const TABLE: &str = "zorg_send_proposal_locks";
 

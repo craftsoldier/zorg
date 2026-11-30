@@ -12,6 +12,7 @@ use zcash_protocol::{
 };
 use zorg::keys;
 use zorg::network::WalletNetwork;
+use zorg::send;
 use zorg::sync;
 
 /// The runtime every lightwalletd call runs on, for the life of the process.
@@ -352,8 +353,8 @@ fn run_in(root: std::path::PathBuf, args: Args) -> Result<(), String> {
                 }
             };
             let keys = [('b', balances), ('s', "settings")];
-            let shieldable = sync::get_wallet_balance(account)
-                .is_ok_and(|b| b.transparent + b.transparent_pending >= sync::SHIELDING_THRESHOLD);
+            let shieldable = zorg::history::get_wallet_balance(account)
+                .is_ok_and(|b| b.transparent + b.transparent_pending >= send::SHIELDING_THRESHOLD);
             let items = if shieldable {
                 vec![
                     actions[0].clone(),
@@ -453,7 +454,7 @@ fn run_in(root: std::path::PathBuf, args: Args) -> Result<(), String> {
             .iter()
             .map(|a| {
                 let balance = zorg::account::ensure_database_exists(a)
-                    .and_then(|()| sync::get_wallet_balance(a))
+                    .and_then(|()| zorg::history::get_wallet_balance(a))
                     .map(|b| terminal::zec(b.total, 2))
                     .unwrap_or_else(|_| "?".into());
                 format!("{:<20} {balance} {}", a.name, a.network.unit())
@@ -474,7 +475,7 @@ fn run_in(root: std::path::PathBuf, args: Args) -> Result<(), String> {
         for account in &targets {
             println!("{}:", account.name);
             let result = zorg::account::ensure_database_exists(account).and_then(|()| {
-                let client = RUNTIME.block_on(zorg::sync_engine::connect_endpoint(
+                let client = RUNTIME.block_on(sync::connect_endpoint(
                     account.network,
                     server(account.network).as_deref(),
                 ));
@@ -506,7 +507,7 @@ fn run_in(root: std::path::PathBuf, args: Args) -> Result<(), String> {
                 }
                 zorg::account::transparent_address(selected)?
             } else if args.options.contains_key("--new") {
-                sync::get_next_available_address(selected)?
+                zorg::history::get_next_available_address(selected)?
             } else {
                 zorg::account::current_address(selected)?
             };
@@ -573,7 +574,7 @@ fn run_in(root: std::path::PathBuf, args: Args) -> Result<(), String> {
 
 /// The account screen's balance row for `account`, as dots when `hide` is set.
 fn balance_row(account: &zorg::account::Account, hide: bool) -> String {
-    let balance = sync::get_wallet_balance(account).map_or("unknown".to_string(), |b| {
+    let balance = zorg::history::get_wallet_balance(account).map_or("unknown".to_string(), |b| {
         let unit = account.network.unit();
         let transparent = b.transparent + b.transparent_pending + b.transparent_locked;
         match (hide, transparent) {
@@ -642,7 +643,7 @@ async fn sync_pass(
     account: &zorg::account::Account,
     lwd: Option<&str>,
     failures: usize,
-    client: &mut Option<zorg::sync_engine::LwdClient>,
+    client: &mut Option<sync::LwdClient>,
     updates: &std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let client = match client {
@@ -650,16 +651,16 @@ async fn sync_pass(
         None => {
             let servers = account.network.default_lightwalletd_urls();
             let lwd = lwd.or_else(|| (failures > 0).then(|| servers[failures % servers.len()]));
-            client.insert(zorg::sync_engine::connect_endpoint(account.network, lwd).await?)
+            client.insert(sync::connect_endpoint(account.network, lwd).await?)
         }
     };
-    let tip = zorg::sync_engine::chain_tip(client).await?;
+    let tip = sync::chain_tip(client).await?;
     let progress = sync::get_sync_progress(&account.db_path, account.network)?;
     if progress.is_complete && tip <= progress.chain_tip_height {
         return Ok(());
     }
     let _ = updates.send(Ok(()));
-    zorg::sync_engine::run_sync_inner(&account.db_path, client, account.network, |_| {
+    sync::run_sync_inner(&account.db_path, client, account.network, |_| {
         let _ = updates.send(Ok(()));
     })
     .await
@@ -667,7 +668,7 @@ async fn sync_pass(
 
 /// Syncs one wallet database with the chain.
 fn sync_database(
-    client: &zorg::sync_engine::LwdClient,
+    client: &sync::LwdClient,
     db_path: &str,
     net: WalletNetwork,
 ) -> Result<(), String> {
@@ -689,12 +690,7 @@ fn sync_database(
                 }
             });
         }
-        let result = RUNTIME.block_on(zorg::sync_engine::run_sync_inner(
-            db_path,
-            client,
-            net,
-            |_| {},
-        ));
+        let result = RUNTIME.block_on(sync::run_sync_inner(db_path, client, net, |_| {}));
         drop(stop);
         result
     });
@@ -706,17 +702,13 @@ fn sync_database(
 
 /// Prints one wallet database's sync progress against the chain tip.
 fn print_database_status(
-    client: Option<zorg::sync_engine::LwdClient>,
+    client: Option<sync::LwdClient>,
     db_path: &str,
     net: WalletNetwork,
 ) -> Result<(), String> {
     let p = sync::get_sync_progress(db_path, net)?;
-    let tip = client.and_then(|mut client| {
-        RUNTIME
-            .block_on(zorg::sync_engine::chain_tip(&mut client))
-            .ok()
-    });
-    let verified = zorg::sync_engine::last_completed_sync_at(db_path)?;
+    let tip = client.and_then(|mut client| RUNTIME.block_on(sync::chain_tip(&mut client)).ok());
+    let verified = sync::last_completed_sync_at(db_path)?;
     println!(
         "{}",
         terminal::render_sync_status(p.scanned_height, tip, verified, terminal::unix_now())
@@ -807,11 +799,8 @@ fn create_account(
         None
     };
     let tip = if import && interactive {
-        let mut client = RUNTIME.block_on(zorg::sync_engine::connect_endpoint(
-            net,
-            server(net).as_deref(),
-        ))?;
-        Some(RUNTIME.block_on(zorg::sync_engine::chain_tip(&mut client))?)
+        let mut client = RUNTIME.block_on(sync::connect_endpoint(net, server(net).as_deref()))?;
+        Some(RUNTIME.block_on(sync::chain_tip(&mut client))?)
     } else {
         None
     };
@@ -891,13 +880,10 @@ fn create_account(
     }
     let mut account_birthday = None;
     if let Some(birthday) = birthday {
-        let mut client = RUNTIME.block_on(zorg::sync_engine::connect_endpoint(
-            net,
-            server(net).as_deref(),
-        ))?;
+        let mut client = RUNTIME.block_on(sync::connect_endpoint(net, server(net).as_deref()))?;
         let tip = match tip {
             Some(tip) => tip,
-            None => RUNTIME.block_on(zorg::sync_engine::chain_tip(&mut client))?,
+            None => RUNTIME.block_on(sync::chain_tip(&mut client))?,
         };
         if birthday > tip {
             return Err(format!(
@@ -905,11 +891,8 @@ fn create_account(
                 net.display_name()
             ));
         }
-        account_birthday = Some(RUNTIME.block_on(zorg::sync_engine::fetch_birthday(
-            &mut client,
-            net,
-            birthday,
-        ))?);
+        account_birthday =
+            Some(RUNTIME.block_on(sync::fetch_birthday(&mut client, net, birthday))?);
     }
     zorg::account::ensure_private_wallet_dir(root)?;
     let db_path = root.join(format!("{}.db", uuid::Uuid::new_v4()));
@@ -971,14 +954,9 @@ fn cmd_create(
     server: Option<&str>,
     name: &str,
 ) -> Result<zorg::account::NewAccount, String> {
-    let mut client = RUNTIME.block_on(zorg::sync_engine::connect_endpoint(net, server))?;
-    let birthday =
-        resolve_create_birthday(|| RUNTIME.block_on(zorg::sync_engine::chain_tip(&mut client)))?;
-    let account_birthday = RUNTIME.block_on(zorg::sync_engine::fetch_birthday(
-        &mut client,
-        net,
-        birthday,
-    ))?;
+    let mut client = RUNTIME.block_on(sync::connect_endpoint(net, server))?;
+    let birthday = resolve_create_birthday(|| RUNTIME.block_on(sync::chain_tip(&mut client)))?;
+    let account_birthday = RUNTIME.block_on(sync::fetch_birthday(&mut client, net, birthday))?;
     let mnemonic = keys::generate_mnemonic();
     let seed = keys::mnemonic_to_seed(&mnemonic)?;
     let created =
@@ -1089,7 +1067,7 @@ fn receive(account: &zorg::account::Account) -> Result<(), String> {
             Some(0) => {
                 terminal::copy(transparent.as_ref().unwrap_or(&address)).map(|()| "Copied.".into())
             }
-            Some(_) => sync::get_next_available_address(account).map(|new| {
+            Some(_) => zorg::history::get_next_available_address(account).map(|new| {
                 address = new;
                 "New address.".into()
             }),
@@ -1289,7 +1267,7 @@ fn choose_server(root: &std::path::Path, network: WalletNetwork) -> Result<bool,
         return Ok(true);
     }
     let url = terminal::ask("Server URL", false, None, |_| Ok(()))?;
-    RUNTIME.block_on(zorg::sync_engine::connect_endpoint(network, Some(&url)))?;
+    RUNTIME.block_on(sync::connect_endpoint(network, Some(&url)))?;
     zorg::account::set_server(root, network, Some(&url))?;
     Ok(true)
 }
@@ -1325,7 +1303,7 @@ fn show_viewing_key(account: &zorg::account::Account) -> Result<(), String> {
 /// one in full, until Esc goes back.
 fn history(account: &zorg::account::Account, hide: bool) -> Result<(), String> {
     let net = account.network;
-    let txs = sync::get_transaction_history(account, None)?;
+    let txs = zorg::history::get_transaction_history(account, None)?;
     if txs.is_empty() {
         println!("No transactions yet.\n");
         return terminal::wait_for("Esc back");
@@ -1418,7 +1396,7 @@ fn cmd_delete(
     if interactive {
         let unit = account.network.unit();
         let balance = address.as_ref().map(|_| {
-            sync::get_wallet_balance(account).map_or("unknown".to_string(), |b| {
+            zorg::history::get_wallet_balance(account).map_or("unknown".to_string(), |b| {
                 let amount = if hide {
                     "••••".into()
                 } else {
@@ -1548,7 +1526,7 @@ fn cmd_recovery(account: &zorg::account::Account) -> Result<(), String> {
 
 fn cmd_balance(account: &zorg::account::Account) -> Result<(), String> {
     let net = account.network;
-    let bal = sync::get_wallet_balance(account)?;
+    let bal = zorg::history::get_wallet_balance(account)?;
     println!("Spendable:  {}", terminal::fmt_zec(bal.spendable, net));
     let pending = bal.change_pending_confirmation + bal.value_pending_spendability;
     println!("Pending:    {}", terminal::fmt_zec(pending, net));
@@ -1592,10 +1570,10 @@ fn cmd_send(
     max: bool,
 ) -> Result<(), String> {
     let net = account.network;
-    let mut client = RUNTIME.block_on(zorg::sync_engine::connect_endpoint(net, server))?;
+    let mut client = RUNTIME.block_on(sync::connect_endpoint(net, server))?;
     let interactive = terminal::interactive();
     let unit = net.unit();
-    let balance = sync::get_wallet_balance(account)?.spendable;
+    let balance = zorg::history::get_wallet_balance(account)?.spendable;
     let guided = positional.is_empty() || (positional.len() < 2 && !max);
     let to = match positional.first() {
         Some(to) => to.clone(),
@@ -1614,15 +1592,15 @@ fn cmd_send(
     }
     let amount_zat = match positional.get(1) {
         Some(amount) => parse_zatoshi_amount(amount)?,
-        None if max => sync::max_amount(account, to)?,
+        None if max => send::max_amount(account, to)?,
         None => {
-            let fill = || sync::max_amount(account, to).map(|zat| terminal::zec(zat, 0));
+            let fill = || send::max_amount(account, to).map(|zat| terminal::zec(zat, 0));
             let question = format!(
                 "Amount ({} {unit} available · Tab max amount)",
                 terminal::zec(balance, 2)
             );
             let amount = terminal::ask(&question, false, Some(&fill), |amount| {
-                let max = sync::max_amount(account, to)?;
+                let max = send::max_amount(account, to)?;
                 if parse_zatoshi_amount(amount)? > max {
                     return Err(format!(
                         "You can send at most {} {unit} after the fee",
@@ -1648,7 +1626,7 @@ fn cmd_send(
     }
     .filter(|memo| !memo.trim().is_empty());
     // The card and summary show an estimate, so nothing is locked while they wait.
-    let fee = sync::estimate_fee(account, to, amount_zat, memo)?;
+    let fee = send::estimate_fee(account, to, amount_zat, memo)?;
     let card = |full: bool| {
         let total = amount_zat + fee;
         let mut lines = vec![
@@ -1691,9 +1669,9 @@ fn cmd_send(
             progress.show("Waiting for Touch ID…");
         }
         let seed = keys::mnemonic_to_seed(&phrase(account)?)?;
-        let proposal = sync::propose_send(account, to, amount_zat, memo)?;
+        let proposal = send::propose_send(account, to, amount_zat, memo)?;
         let proposed_fee = proposal.fee_zatoshi;
-        RUNTIME.block_on(sync::execute_proposal_with_seed_loader(
+        RUNTIME.block_on(send::execute_proposal_with_seed_loader(
             &mut client,
             proposal,
             |_, _| {
@@ -1761,11 +1739,11 @@ fn cmd_send(
 /// same authorization as a send.
 fn cmd_shield(account: &zorg::account::Account, server: Option<&str>) -> Result<(), String> {
     let net = account.network;
-    let mut client = RUNTIME.block_on(zorg::sync_engine::connect_endpoint(net, server))?;
+    let mut client = RUNTIME.block_on(sync::connect_endpoint(net, server))?;
     let interactive = terminal::interactive();
     let unit = net.unit();
     // The card and summary show an estimate, so nothing is locked while they wait.
-    let (amount, fee) = sync::estimate_shield(account)?;
+    let (amount, fee) = send::estimate_shield(account)?;
     let card = |_full: bool| {
         vec![
             format!(
@@ -1796,12 +1774,12 @@ fn cmd_shield(account: &zorg::account::Account, server: Option<&str>) -> Result<
             progress.show("Waiting for Touch ID…");
         }
         let seed = keys::mnemonic_to_seed(&phrase(account)?)?;
-        let proposal = sync::propose_shield(account)?;
+        let proposal = send::propose_shield(account)?;
         let proposed_fee = proposal.fee_zatoshi;
         let proposed_amount = proposal
             .transparent_input_zatoshi()
             .saturating_sub(proposed_fee);
-        RUNTIME.block_on(sync::execute_proposal_with_seed_loader(
+        RUNTIME.block_on(send::execute_proposal_with_seed_loader(
             &mut client,
             proposal,
             |_, _| {
@@ -1863,7 +1841,7 @@ fn cmd_shield(account: &zorg::account::Account, server: Option<&str>) -> Result<
 }
 
 fn cmd_history(account: &zorg::account::Account, limit: Option<u32>) -> Result<(), String> {
-    let txs = sync::get_transaction_history(account, limit)?;
+    let txs = zorg::history::get_transaction_history(account, limit)?;
     if txs.is_empty() {
         println!("No transactions yet.");
     }
@@ -1889,7 +1867,7 @@ fn cmd_history(account: &zorg::account::Account, limit: Option<u32>) -> Result<(
 fn cmd_tx(account: &zorg::account::Account, txid: &str, hide: bool) -> Result<(), String> {
     let net = account.network;
     let txid = parse_txid(txid)?;
-    let rows: Vec<_> = sync::get_transaction_history(account, None)?
+    let rows: Vec<_> = zorg::history::get_transaction_history(account, None)?
         .into_iter()
         .filter(|tx| tx.txid == txid)
         .collect();
@@ -1908,7 +1886,7 @@ fn cmd_tx(account: &zorg::account::Account, txid: &str, hide: bool) -> Result<()
         }
     };
     for tx in rows {
-        let detail = sync::get_transaction_detail(account, &txid, &tx.tx_kind)?;
+        let detail = zorg::history::get_transaction_detail(account, &txid, &tx.tx_kind)?;
         let status = match tx.mined_height {
             0 => String::new(),
             h => format!("   mined at block {h}"),

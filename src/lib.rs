@@ -9,11 +9,12 @@ compile_error!("zorg runs only on macOS: recovery phrases require macOS authenti
 
 pub mod account;
 pub(crate) mod db;
+pub mod history;
 pub mod keys;
 pub mod network;
 pub mod secret_store;
+pub mod send;
 pub mod sync;
-pub mod sync_engine;
 
 struct StderrLogger;
 

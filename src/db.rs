@@ -153,6 +153,24 @@ pub(crate) fn open_readonly_conn_with_timeout(
     Ok(conn)
 }
 
+pub(crate) fn open_wallet_db(
+    db_path: &str,
+    network: WalletNetwork,
+) -> Result<WalletDatabase, String> {
+    open_wallet_db_with_timeout(db_path, network, WALLET_DB_BUSY_TIMEOUT)
+}
+
+pub(crate) fn open_wallet_db_for_read(
+    db_path: &str,
+    network: WalletNetwork,
+) -> Result<WalletDatabase, String> {
+    open_wallet_db_for_read_with_timeout(db_path, network, READ_DB_BUSY_TIMEOUT)
+}
+
+pub(crate) fn open_readonly_conn(db_path: &str) -> Result<rusqlite::Connection, String> {
+    open_readonly_conn_with_timeout(db_path, Some(READ_DB_BUSY_TIMEOUT))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

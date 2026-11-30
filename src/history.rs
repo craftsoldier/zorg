@@ -11,7 +11,7 @@
 //!     `decrypt_and_store_transaction`, `set_transaction_status`).
 //!
 //! None of these belong to the orchestration loop — the loop lives
-//! in `sync_engine.rs`. They're one-shot lookups, so extracting them into their own submodule keeps
+//! in `sync.rs`. They're one-shot lookups, so extracting them into their own submodule keeps
 //! `sync.rs` focused on per-wallet infrastructure (DB open,
 //! chain-tip update, scan range management).
 
@@ -28,10 +28,10 @@ use zcash_protocol::{consensus::BranchId, memo::Memo, value::Zatoshis};
 use zcash_script::{opcode::PushValue, script::Sig};
 
 use crate::account::{parse_account_uuid, Account};
-use crate::db::with_wallet_db_write_lock;
+use crate::db::{
+    open_readonly_conn, open_wallet_db, open_wallet_db_for_read, with_wallet_db_write_lock,
+};
 use crate::network::WalletNetwork;
-
-use super::{open_readonly_conn, open_wallet_db, open_wallet_db_for_read};
 
 const TRANSPARENT_POOL: i64 = 0;
 const SAPLING_POOL: i64 = 2;
@@ -676,7 +676,7 @@ fn build_classified_tx(
 ///
 /// `raw_tx` is the full serialized transaction bytes ready to feed
 /// back into `send_transaction` — no re-encoding required. The
-/// resubmit path at `sync::send::resubmit_pending_transactions`
+/// resubmit path at `send::resubmit_pending_transactions`
 /// consumes this struct directly.
 pub(crate) struct ResubmittableTx {
     pub txid: TxId,
