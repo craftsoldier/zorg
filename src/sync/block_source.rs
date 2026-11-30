@@ -15,7 +15,7 @@
 //!      lightwalletd; tee'ing them through a file would just slow the
 //!      scan down.
 //!
-//! The type is visible only to the `sync_engine` module tree
+//! The type is visible only to the `sync` module tree
 //! (`pub(super)`); callers construct one via
 //! [`MemoryBlockSource::new`] and hand it straight to
 //! `scan_cached_blocks`.

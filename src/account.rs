@@ -665,7 +665,7 @@ mod tests {
         .unwrap()
         .update_chain_tip(zcash_protocol::consensus::BlockHeight::from_u32(2_500_000))
         .unwrap();
-        let renewed_address = crate::sync::get_next_available_address(&account).unwrap();
+        let renewed_address = crate::history::get_next_available_address(&account).unwrap();
 
         assert_ne!(default_address, renewed_address);
         assert_eq!(renewed_address, current_address(&account).unwrap());

@@ -5,7 +5,7 @@
 //! lightwalletd backend via tonic: opening the gRPC channel (TLS for
 //! `https://`, plaintext for local `http://` regtest), pulling down the
 //! sapling + orchard subtree roots, and streaming compact blocks for
-//! one scan batch. The orchestration loop in `sync_engine::mod`
+//! one scan batch. The orchestration loop in `sync`
 //! treats this module as its network edge — it calls the helpers
 //! here, hands their outputs to librustzcash (`put_*_subtree_roots`,
 //! `scan_cached_blocks`), and never talks to tonic itself.
