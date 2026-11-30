@@ -43,7 +43,7 @@ pub type LwdClient = CompactTxStreamerClient<Channel>;
 pub async fn connect_endpoint(
     network: WalletNetwork,
     explicit: Option<&str>,
-) -> Result<LwdClient, String> {
+) -> Result<LwdClient, SyncError> {
     let defaults;
     let urls = match explicit.as_ref() {
         Some(url) => std::slice::from_ref(url),
@@ -52,7 +52,7 @@ pub async fn connect_endpoint(
             defaults
         }
     };
-    let mut last_error = String::new();
+    let mut last_error = SyncError::net("no server to connect to");
     for (i, url) in urls.iter().enumerate() {
         match connect(network, url).await {
             Ok(client) => {
@@ -62,7 +62,7 @@ pub async fn connect_endpoint(
                 return Ok(client);
             }
             Err(e) => {
-                last_error = e.to_string();
+                last_error = e;
                 if i + 1 < urls.len() {
                     log::warn!("{url} unreachable ({last_error}); trying next endpoint");
                 }

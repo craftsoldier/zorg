@@ -475,13 +475,12 @@ fn run_in(root: std::path::PathBuf, args: Args) -> Result<(), String> {
         for account in &targets {
             println!("{}:", account.name);
             let result = zorg::account::ensure_database_exists(account).and_then(|()| {
-                let client = RUNTIME.block_on(sync::connect_endpoint(
-                    account.network,
-                    server(account.network).as_deref(),
-                ));
+                let lwd = server(account.network);
                 if cmd == "sync" {
-                    sync_database(&client?, &account.db_path, account.network)
+                    sync_database(account, lwd.as_deref())
                 } else {
+                    let client =
+                        RUNTIME.block_on(sync::connect_endpoint(account.network, lwd.as_deref()));
                     print_database_status(client.ok(), &account.db_path, account.network)
                 }
             });
@@ -620,58 +619,27 @@ async fn auto_sync(
     let mut client = None;
     let mut failures = 0;
     loop {
-        let result = sync_pass(&account, lwd.as_deref(), failures, &mut client, &updates).await;
+        let tick = || {
+            let _ = updates.send(Ok(()));
+        };
+        let result =
+            sync::sync_account(&account, lwd.as_deref(), failures, &mut client, tick).await;
         if result.is_err() {
             client = None;
             failures += 1;
         }
-        let _ = updates.send(result.map_err(|e| {
-            if e.starts_with("network:") {
-                "server unreachable · retrying".to_string()
-            } else {
-                "failed · retrying".to_string()
-            }
+        let _ = updates.send(result.map_err(|e| match e {
+            sync::SyncError::Network(_) => "server unreachable · retrying".to_string(),
+            _ => "failed · retrying".to_string(),
         }));
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
 }
 
-/// One `auto_sync` check: connects when `client` is none, then syncs if the
-/// chain tip is ahead of the wallet. After `failures` failed checks it connects
-/// to the built-in server that many places down the list, wrapping around.
-async fn sync_pass(
-    account: &zorg::account::Account,
-    lwd: Option<&str>,
-    failures: usize,
-    client: &mut Option<sync::LwdClient>,
-    updates: &std::sync::mpsc::Sender<Result<(), String>>,
-) -> Result<(), String> {
-    let client = match client {
-        Some(client) => client,
-        None => {
-            let servers = account.network.default_lightwalletd_urls();
-            let lwd = lwd.or_else(|| (failures > 0).then(|| servers[failures % servers.len()]));
-            client.insert(sync::connect_endpoint(account.network, lwd).await?)
-        }
-    };
-    let tip = sync::chain_tip(client).await?;
-    let progress = sync::get_sync_progress(&account.db_path, account.network)?;
-    if progress.is_complete && tip <= progress.chain_tip_height {
-        return Ok(());
-    }
-    let _ = updates.send(Ok(()));
-    sync::run_sync_inner(&account.db_path, client, account.network, |_| {
-        let _ = updates.send(Ok(()));
-    })
-    .await
-}
-
-/// Syncs one wallet database with the chain.
-fn sync_database(
-    client: &sync::LwdClient,
-    db_path: &str,
-    net: WalletNetwork,
-) -> Result<(), String> {
+/// Brings `account`'s database to the chain tip, over the server `lwd` or the
+/// built-in ones.
+fn sync_database(account: &zorg::account::Account, lwd: Option<&str>) -> Result<(), String> {
+    let (db_path, net) = (account.db_path.as_str(), account.network);
     let progress = terminal::Progress::hidden_bar();
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let result = std::thread::scope(|scope| {
@@ -690,7 +658,7 @@ fn sync_database(
                 }
             });
         }
-        let result = RUNTIME.block_on(sync::run_sync_inner(db_path, client, net, |_| {}));
+        let result = RUNTIME.block_on(sync::sync_account(account, lwd, 0, &mut None, || {}));
         drop(stop);
         result
     });

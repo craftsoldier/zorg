@@ -15,6 +15,7 @@ use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
 
 use crate::{
+    account::Account,
     db::{
         open_readonly_conn_with_timeout, open_wallet_db_for_read, open_wallet_db_with_timeout,
         open_wallet_raw_conn_with_timeout, with_wallet_db_write_lock, WalletDatabase,
@@ -39,7 +40,7 @@ use transparent::refresh_utxos;
 /// Classified sync-engine failure. The scan loop rewinds on `Continuity`;
 /// the retry wrapper asks `is_transient` whether to try again.
 #[derive(Debug, Clone)]
-pub(crate) enum SyncError {
+pub enum SyncError {
     /// `scan_cached_blocks` reported a `PrevHashMismatch` or
     /// `BlockHeightDiscontinuity` at `at_height`, meaning the wallet's
     /// stored chain state no longer agrees with the one lightwalletd is
@@ -143,11 +144,10 @@ impl fmt::Display for SyncError {
 
 impl std::error::Error for SyncError {}
 
-/// Progress event sent to caller.
-#[derive(Clone, Debug)]
-pub struct SyncProgressEvent {
-    pub scanned_height: u64,
-    pub chain_tip_height: u64,
+impl From<SyncError> for String {
+    fn from(error: SyncError) -> Self {
+        error.to_string()
+    }
 }
 
 const BATCH_SIZE: u32 = 2000;
@@ -749,51 +749,75 @@ async fn repair_anchor_root_mismatch_if_needed(
 
 // ==================== Main sync ====================
 
+/// Brings `account`'s database to the chain tip: connects when `client` is
+/// none, then syncs if the chain tip is ahead of the wallet or its last sync
+/// did not finish. It connects to `lwd` when given; otherwise, after
+/// `failures` failed calls, to the built-in server that many places down the
+/// list, wrapping around. Calls `tick` when a sync starts and after each batch.
+pub async fn sync_account(
+    account: &Account,
+    lwd: Option<&str>,
+    failures: usize,
+    client: &mut Option<LwdClient>,
+    tick: impl Fn() + Send + Sync,
+) -> Result<(), SyncError> {
+    crate::account::ensure_db_migrated_once(&account.db_path, account.network)
+        .map_err(SyncError::db)?;
+    let client = match client {
+        Some(client) => client,
+        None => {
+            let servers = account.network.default_lightwalletd_urls();
+            let lwd = lwd.or_else(|| (failures > 0).then(|| servers[failures % servers.len()]));
+            client.insert(connect_endpoint(account.network, lwd).await?)
+        }
+    };
+    let tip = get_latest_block(client).await?.height;
+    let progress = get_sync_progress(&account.db_path, account.network).map_err(SyncError::db)?;
+    if progress.is_complete && tip <= progress.chain_tip_height {
+        return Ok(());
+    }
+    tick();
+    run_sync_inner(&account.db_path, client, account.network, tick).await
+}
+
 /// Run the full sync loop with automatic retry on failure.
 /// Retries up to 3 times with exponential backoff (2s, 4s, 8s).
-pub async fn run_sync_inner(
+async fn run_sync_inner(
     db_data_path: &str,
     client: &LwdClient,
     network: WalletNetwork,
-    progress_fn: impl Fn(SyncProgressEvent) + Send + Sync,
-) -> Result<(), String> {
+    tick: impl Fn() + Send + Sync,
+) -> Result<(), SyncError> {
     const MAX_RETRIES: u32 = 3;
-    crate::account::ensure_db_migrated_once(db_data_path, network)?;
-    let mut last_err = String::new();
-
-    for attempt in 0..=MAX_RETRIES {
-        if attempt > 0 {
-            let delay_secs = 1u64 << attempt; // 2, 4, 8
-            log::warn!(
-                "sync: retry {}/{} in {}s (error: {})",
-                attempt,
-                MAX_RETRIES,
-                delay_secs,
-                last_err
-            );
-            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-        }
-
-        match run_sync_impl(db_data_path, client, network, &progress_fn).await {
+    let mut attempt = 0;
+    loop {
+        match run_sync_impl(db_data_path, client, network, &tick).await {
             Ok(()) => return Ok(()),
-            Err(sync_err) => {
-                // A `Continuity` error reaching this layer means the scan
-                // loop exhausted its rewind budget; the next attempt gets a
-                // fresh one.
-                let err_string = sync_err.to_string();
-                if !sync_err.is_transient() {
-                    log::error!("sync: fatal error, not retrying: {err_string}");
-                    return Err(err_string);
-                }
-                last_err = err_string;
-                if attempt == MAX_RETRIES {
-                    log::error!("sync: all {} retries exhausted", MAX_RETRIES);
-                }
+            Err(e) if !e.is_transient() => {
+                log::error!("sync: fatal error, not retrying: {e}");
+                return Err(e);
+            }
+            Err(e) if attempt == MAX_RETRIES => {
+                log::error!("sync: all {} retries exhausted", MAX_RETRIES);
+                return Err(e);
+            }
+            // A `Continuity` error reaching this layer means the scan
+            // loop exhausted its rewind budget; the next attempt gets a
+            // fresh one.
+            Err(e) => {
+                attempt += 1;
+                let delay_secs = 1u64 << attempt; // 2, 4, 8
+                log::warn!(
+                    "sync: retry {}/{} in {}s (error: {})",
+                    attempt,
+                    MAX_RETRIES,
+                    delay_secs,
+                    e
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
             }
         }
     }
-
-    Err(last_err)
 }
 
 /// Inner sync implementation. Called by run_sync_inner (with retry wrapper).
@@ -801,7 +825,7 @@ async fn run_sync_impl(
     db_data_path: &str,
     client: &LwdClient,
     network: WalletNetwork,
-    progress_fn: &(impl Fn(SyncProgressEvent) + Send + Sync),
+    tick: &(impl Fn() + Send + Sync),
 ) -> Result<(), SyncError> {
     let default_batch_size = BATCH_SIZE;
     let base_batch_size = effective_base_batch_size(default_batch_size);
@@ -990,10 +1014,7 @@ async fn run_sync_impl(
             break;
         };
         let batch_blocks = u32::from(end).saturating_sub(u32::from(start)) as u64;
-        progress_fn(SyncProgressEvent {
-            scanned_height: u32::from(start) as u64,
-            chain_tip_height: current_tip_height,
-        });
+        tick();
         log::info!(
             "sync: scanning {}-{} (priority {:?}{}, batch={})",
             u32::from(start),
@@ -1360,12 +1381,8 @@ async fn run_sync_impl(
         }
         // Report progress
         let remaining = pending_scan_blocks(&post_scan_ranges);
-        let progress = SyncProgressEvent {
-            scanned_height: u32::from(end) as u64,
-            chain_tip_height: current_tip_height,
-        };
         log::info!("sync: {} blocks remaining", remaining);
-        progress_fn(progress);
+        tick();
         #[cfg(debug_assertions)]
         maybe_sleep_for_e2e_sync_batch_delay().await;
     }
@@ -1381,12 +1398,7 @@ async fn run_sync_impl(
         mark_sync_completed(db_data_path, final_tip_height)
     })
     .map_err(SyncError::db)?;
-    // Final progress
-    let final_progress = SyncProgressEvent {
-        scanned_height: final_scanned_height,
-        chain_tip_height: final_tip_height,
-    };
-    progress_fn(final_progress);
+    tick();
 
     Ok(())
 }
