@@ -32,12 +32,12 @@ pub fn mnemonic_to_seed(phrase: &str) -> Result<SecretVec<u8>, String> {
     Ok(secret_seed)
 }
 
-/// Standard shielded address request: Orchard + Sapling, no transparent.
-/// Matches the behavior of zodl/Zashi wallets.
+/// Standard shielded address request: Orchard only, because ZIP 219 closes
+/// Sapling to new funds.
 pub fn shielded_address_request() -> UnifiedAddressRequest {
     UnifiedAddressRequest::custom(
         ReceiverRequirement::Require, // Orchard
-        ReceiverRequirement::Require, // Sapling
+        ReceiverRequirement::Omit,    // Sapling
         ReceiverRequirement::Omit,    // Transparent
     )
     .expect("valid receiver requirements")

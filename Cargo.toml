@@ -1,6 +1,6 @@
 [package]
 name = "zorg"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "A fast, lightweight, CLI-only Zcash wallet: accounts, shielded sync, and native Orchard sends from your terminal."
 license = "MIT OR Apache-2.0"
@@ -22,7 +22,7 @@ standalone = []
 packaged = ["dep:security-framework"]
 
 [dependencies]
-sapling-crypto = { version = "0.9", default-features = false, features = ["circuit"] }
+sapling-crypto = { version = "0.10", default-features = false, features = ["circuit"] }
 uuid = { version = "1.1", features = ["v4"] }
 
 # Key generation
@@ -58,28 +58,28 @@ dialoguer = "0.12.0"
 
 # Zcash core
 [dependencies.zcash_primitives]
-version = "0.31.0"
+version = "0.32.1"
 
 [dependencies.zcash_address]
-version = "0.14.0"
+version = "0.15.1"
 
 [dependencies.zcash_keys]
-version = "0.17.0"
+version = "0.18.1"
 features = ["orchard"]
 
 [dependencies.zcash_protocol]
-version = "0.11.0"
+version = "0.12.1"
 
 [dependencies.transparent]
 package = "zcash_transparent"
-version = "0.11.0"
+version = "0.13.1"
 
 [dependencies.zcash_script]
-version = "0.6.0"
+version = "0.7.1"
 default-features = false
 
 [dependencies.zcash_client_backend]
-version = "0.25.0"
+version = "0.26.0"
 features = [
     "orchard",
     "transparent-inputs",
@@ -87,13 +87,13 @@ features = [
 ]
 
 [dependencies.zcash_client_sqlite]
-version = "0.23.0"
+version = "0.24.0"
 features = ["orchard", "transparent-inputs"]
 
 # Keep Orchard aligned with the released librustzcash family
 # to avoid type conflicts.
 [dependencies.orchard]
-version = "0.16.0"
+version = "0.17.0"
 
 [dev-dependencies]
 hex = "0.4"

@@ -1897,7 +1897,8 @@ fn cmd_tx(account: &zorg::account::Account, txid: &str, hide: bool) -> Result<()
 
 /// The txid in `text`, written the way block explorers and `zorg history` show it.
 fn parse_txid(text: &str) -> Result<TxId, String> {
-    TxId::from_hex(text.trim()).ok_or("Not a valid txid; expected 64 hexadecimal characters".into())
+    TxId::from_hex(text.trim())
+        .map_err(|_| "Not a valid txid; expected 64 hexadecimal characters".into())
 }
 
 // ── helpers ──
@@ -2123,7 +2124,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             address_receivers(&shielded.encode(&net)).unwrap(),
-            [PoolType::ORCHARD, PoolType::SAPLING]
+            [PoolType::ORCHARD]
         );
         assert_eq!(
             address_receivers(&transparent.encode(&net)).unwrap(),

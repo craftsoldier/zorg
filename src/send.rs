@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::{ExposeSecret, SecretVec};
 
-use transparent::{address::TransparentAddress, keys::TransparentKeyScope};
+use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::wallet::input_selection::{
     GreedyInputSelector, LockedInputPolicy, SpendPolicy,
 };
@@ -23,11 +23,15 @@ use zcash_client_backend::{
         WalletRead,
     },
     fees::{zip317::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy, StandardFeeRule},
-    wallet::{LockOwner, OvkPolicy},
+    proposal::{MaxTransactionSize, Proposal},
+    wallet::{LockOwner, OutputRef, OvkPolicy},
     zip321::{Payment, TransactionRequest},
 };
 use zcash_client_sqlite::{util::SystemClock, AccountUuid, ReceivedNoteId};
-use zcash_keys::keys::UnifiedSpendingKey;
+use zcash_keys::{
+    address::TransparentReceiver,
+    keys::{transparent::TransparentKeyScope, UnifiedSpendingKey},
+};
 use zcash_primitives::transaction::TxId;
 use zcash_protocol::{
     consensus::BlockHeight, memo::MemoBytes, value::Zatoshis, PoolType, ShieldedPool,
@@ -44,13 +48,20 @@ pub(crate) use proposal_locks::recover_previous_process;
 
 pub type WalletFeeRule = StandardFeeRule;
 
+type TreeError =
+    shardtree::error::ShardTreeError<zcash_client_sqlite::wallet::commitment_tree::Error>;
+
 const SEND_PROPOSAL_LOCK_BLOCKS: u32 = 40;
+
+const SAPLING_FUNDS_NEEDED: &str =
+    "This is a Sapling address, which can only be paid from Sapling \
+     funds, and this account doesn't have enough of them. Ask for a unified address instead.";
 
 // ======================== Result Structs ========================
 
 /// A send proposal whose inputs are locked to `owner` until it is executed or released.
 pub struct ProposalResult<N = ReceivedNoteId> {
-    proposal: zcash_client_backend::proposal::Proposal<WalletFeeRule, N>,
+    proposal: Proposal<WalletFeeRule, N>,
     network: WalletNetwork,
     account_id: AccountUuid,
     db_path: String,
@@ -61,12 +72,7 @@ pub struct ProposalResult<N = ReceivedNoteId> {
 impl<N> ProposalResult<N> {
     /// The value of the proposal's transparent inputs.
     pub fn transparent_input_zatoshi(&self) -> u64 {
-        self.proposal
-            .steps()
-            .iter()
-            .flat_map(|s| s.transparent_inputs())
-            .map(|utxo| u64::from(utxo.txout().value()))
-            .sum()
+        transparent_input_value(&self.proposal)
     }
 }
 
@@ -139,20 +145,21 @@ fn zip317_helper() -> (
     (change_strategy, GreedyInputSelector::new())
 }
 
+fn parse_address(address: &str) -> Result<ZcashAddress, String> {
+    address.parse().map_err(|e| format!("Bad address: {e}"))
+}
+
 fn build_send_request(
-    to_address: &str,
+    to: &ZcashAddress,
     amount_zatoshi: u64,
     memo_str: Option<&str>,
 ) -> Result<TransactionRequest, String> {
-    let to: zcash_address::ZcashAddress = to_address
-        .parse()
-        .map_err(|e| format!("Bad address: {e}"))?;
     let value = Zatoshis::from_u64(amount_zatoshi).map_err(|_| "Bad amount")?;
     let memo_bytes = memo_str
         .map(|m| MemoBytes::from_bytes(m.as_bytes()))
         .transpose()
         .map_err(|e| format!("Bad memo: {e}"))?;
-    let payment = Payment::new(to, Some(value), memo_bytes, None, None, vec![])
+    let payment = Payment::new(to.clone(), Some(value), memo_bytes, None, None, vec![])
         .map_err(|e| format!("Cannot create payment: {e}"))?;
     TransactionRequest::new(vec![payment]).map_err(|e| format!("{e:?}"))
 }
@@ -176,9 +183,7 @@ pub(super) async fn live_send_expiry_height(
     Ok(std::cmp::max(tip_h, min_target) + SEND_PROPOSAL_LOCK_BLOCKS)
 }
 
-pub(super) fn proposal_input_refs<N>(
-    proposal: &zcash_client_backend::proposal::Proposal<WalletFeeRule, N>,
-) -> Vec<zcash_client_backend::wallet::OutputRef> {
+pub(super) fn proposal_input_refs<N>(proposal: &Proposal<WalletFeeRule, N>) -> Vec<OutputRef> {
     proposal
         .steps()
         .iter()
@@ -187,7 +192,7 @@ pub(super) fn proposal_input_refs<N>(
                 .into_iter()
                 .flat_map(|inputs| {
                     inputs.notes().iter().map(|note| {
-                        zcash_client_backend::wallet::OutputRef::new(
+                        OutputRef::new(
                             *note.txid(),
                             PoolType::Shielded(note.note().pool()),
                             u32::from(note.output_index()),
@@ -196,29 +201,87 @@ pub(super) fn proposal_input_refs<N>(
                 })
                 .chain(step.transparent_inputs().iter().map(|utxo| {
                     let op = utxo.outpoint();
-                    zcash_client_backend::wallet::OutputRef::new(
-                        *op.txid(),
-                        PoolType::TRANSPARENT,
-                        op.n(),
-                    )
+                    OutputRef::new(TxId::from_bytes(*op.hash()), PoolType::TRANSPARENT, op.n())
                 }))
         })
         .collect()
 }
 
-fn ordinary_send_spend_pools() -> Vec<ShieldedPool> {
-    vec![
-        ShieldedPool::Sapling,
-        ShieldedPool::Orchard,
-        ShieldedPool::Ironwood,
-    ]
+/// Whether a payment to `to` is delivered as a Sapling output, which since NU8
+/// only Sapling funds can pay for.
+fn pays_sapling(to: &ZcashAddress) -> bool {
+    to.can_receive_as(PoolType::SAPLING) && !to.can_receive_as(PoolType::ORCHARD)
 }
 
-fn ordinary_send_spend_policy() -> SpendPolicy {
-    SpendPolicy::shielded_pools(ordinary_send_spend_pools())
+/// The pools a send to `to` may spend from.
+fn spend_pools(to: &ZcashAddress) -> Vec<ShieldedPool> {
+    if pays_sapling(to) {
+        vec![ShieldedPool::Sapling]
+    } else {
+        vec![
+            ShieldedPool::Sapling,
+            ShieldedPool::Orchard,
+            ShieldedPool::Ironwood,
+        ]
+    }
+}
+
+/// The fee `proposal` pays, in zatoshis.
+fn proposal_fee<N>(proposal: &Proposal<WalletFeeRule, N>) -> u64 {
+    proposal
+        .steps()
+        .iter()
+        .map(|s| u64::from(s.balance().fee_required()))
+        .sum()
+}
+
+/// The value of `proposal`'s transparent inputs, in zatoshis.
+fn transparent_input_value<N>(proposal: &Proposal<WalletFeeRule, N>) -> u64 {
+    proposal
+        .steps()
+        .iter()
+        .flat_map(|s| s.transparent_inputs())
+        .map(|utxo| u64::from(utxo.value()))
+        .sum()
 }
 
 // ======================== Send ========================
+
+/// A proposal paying `to_address` from `account_id`'s shielded funds, locking
+/// its inputs under `lock_inputs` when given.
+fn transfer_proposal(
+    db: &mut WalletDatabase,
+    network: WalletNetwork,
+    account_id: AccountUuid,
+    to_address: &str,
+    amount_zatoshi: u64,
+    memo_str: Option<&str>,
+    lock_inputs: Option<LockRequest>,
+) -> Result<Proposal<WalletFeeRule, ReceivedNoteId>, String> {
+    let to = parse_address(to_address)?;
+    let request = build_send_request(&to, amount_zatoshi, memo_str)?;
+    let (change_strategy, input_selector) = zip317_helper();
+    wallet::propose_transfer::<_, _, _, _, TreeError>(
+        db,
+        &network,
+        account_id,
+        &input_selector,
+        &change_strategy,
+        request,
+        ConfirmationsPolicy::default(),
+        &SpendPolicy::shielded_pools(spend_pools(&to)),
+        MaxTransactionSize::default(),
+        lock_inputs,
+        None,
+    )
+    .map_err(|e| match e {
+        WalletError::InsufficientFunds { .. } if pays_sapling(&to) => SAPLING_FUNDS_NEEDED.into(),
+        WalletError::InsufficientFunds { .. } => "Not enough spendable funds for this amount \
+             and its fee. Pending funds can be sent once they confirm."
+            .to_string(),
+        e => format!("Propose: {e}"),
+    })
+}
 
 pub fn propose_send(
     account: &Account,
@@ -231,37 +294,16 @@ pub fn propose_send(
     with_wallet_db_write_lock("send.propose_send", || {
         let mut db = open_wallet_db(db_path, network)?;
         let account_id = parse_account_uuid(&account.uuid)?;
-        let request = build_send_request(to_address, amount_zatoshi, memo_str)?;
-        let (change_strategy, input_selector) = zip317_helper();
-        let spend_policy = ordinary_send_spend_policy();
         let owner = LockOwner::random(&mut UnwrapErr(SysRng));
-
-        let proposal = wallet::propose_transfer::<
-            _,
-            _,
-            _,
-            _,
-            shardtree::error::ShardTreeError<zcash_client_sqlite::wallet::commitment_tree::Error>,
-        >(
+        let proposal = transfer_proposal(
             &mut db,
-            &network,
+            network,
             account_id,
-            &input_selector,
-            &change_strategy,
-            request,
-            ConfirmationsPolicy::default(),
-            &spend_policy,
+            to_address,
+            amount_zatoshi,
+            memo_str,
             Some(LockRequest::new(owner, SEND_PROPOSAL_LOCK_BLOCKS)),
-            None,
-        )
-        .map_err(|e| format!("Propose transfer: {e}"))?;
-
-        let fee: u64 = proposal
-            .steps()
-            .iter()
-            .map(|s| u64::from(s.balance().fee_required()))
-            .sum();
-
+        )?;
         let input_refs = proposal_input_refs(&proposal);
         if let Err(e) = proposal_locks::persist(db_path, owner, &input_refs) {
             let _ = wallet::unlock_proposal_inputs(&mut db, &proposal, owner);
@@ -269,12 +311,12 @@ pub fn propose_send(
         }
 
         Ok(ProposalResult {
+            fee_zatoshi: proposal_fee(&proposal),
             proposal,
             network,
             account_id,
             db_path: db_path.to_string(),
             owner,
-            fee_zatoshi: fee,
         })
     })
 }
@@ -285,41 +327,18 @@ pub fn estimate_fee(
     amount_zatoshi: u64,
     memo_str: Option<&str>,
 ) -> Result<u64, String> {
-    let db_path = account.db_path.as_str();
-    let network = account.network;
-    let mut db = open_wallet_db(db_path, network)?;
+    let mut db = open_wallet_db(&account.db_path, account.network)?;
     let account_id = parse_account_uuid(&account.uuid)?;
-    let request = build_send_request(to_address, amount_zatoshi, memo_str)?;
-    let (change_strategy, input_selector) = zip317_helper();
-    let proposal = wallet::propose_transfer::<
-        _,
-        _,
-        _,
-        _,
-        shardtree::error::ShardTreeError<zcash_client_sqlite::wallet::commitment_tree::Error>,
-    >(
+    let proposal = transfer_proposal(
         &mut db,
-        &network,
+        account.network,
         account_id,
-        &input_selector,
-        &change_strategy,
-        request,
-        ConfirmationsPolicy::default(),
-        &ordinary_send_spend_policy(),
+        to_address,
+        amount_zatoshi,
+        memo_str,
         None,
-        None,
-    )
-    .map_err(|e| match e {
-        WalletError::InsufficientFunds { .. } => "Not enough spendable funds for this amount \
-             and its fee. Pending funds can be sent once they confirm."
-            .to_string(),
-        e => format!("Propose: {e}"),
-    })?;
-    Ok(proposal
-        .steps()
-        .iter()
-        .map(|s| u64::from(s.balance().fee_required()))
-        .sum())
+    )?;
+    Ok(proposal_fee(&proposal))
 }
 
 /// The most `account` can send to `to_address` in one transaction: its
@@ -328,28 +347,23 @@ pub fn max_amount(account: &Account, to_address: &str) -> Result<u64, String> {
     let network = account.network;
     let mut db = open_wallet_db(&account.db_path, network)?;
     let account_id = parse_account_uuid(&account.uuid)?;
-    let to = to_address
-        .parse()
-        .map_err(|e| format!("Bad address: {e}"))?;
-    let proposal = wallet::propose_send_max_transfer::<
-        _,
-        _,
-        _,
-        shardtree::error::ShardTreeError<zcash_client_sqlite::wallet::commitment_tree::Error>,
-    >(
+    let to = parse_address(to_address)?;
+    let proposal = wallet::propose_send_max_transfer::<_, _, _, TreeError>(
         &mut db,
         &network,
         account_id,
-        &ordinary_send_spend_pools(),
+        &spend_pools(&to),
         &StandardFeeRule::Zip317,
-        to,
+        to.clone(),
         None,
         MaxSpendMode::MaxSpendable,
         ConfirmationsPolicy::default(),
         &LockedInputPolicy::Exclude,
+        MaxTransactionSize::default(),
         None,
     )
     .map_err(|e| match e {
+        WalletError::InsufficientFunds { .. } if pays_sapling(&to) => SAPLING_FUNDS_NEEDED.into(),
         WalletError::InsufficientFunds { .. } => {
             "Not enough spendable funds to cover the fee. Pending funds can be sent once they \
              confirm."
@@ -538,7 +552,7 @@ fn shielding_proposal(
     network: WalletNetwork,
     account_id: AccountUuid,
     lock_inputs: Option<LockRequest>,
-) -> Result<zcash_client_backend::proposal::Proposal<WalletFeeRule, Infallible>, String> {
+) -> Result<Proposal<WalletFeeRule, Infallible>, String> {
     let tip = db
         .chain_height()
         .map_err(|e| format!("Read chain height: {e}"))?
@@ -558,7 +572,7 @@ fn shielding_proposal(
                 }
             )
         });
-    let from_addrs: Vec<TransparentAddress> = if regular.is_empty() {
+    let from_addrs: Vec<TransparentReceiver> = if regular.is_empty() {
         ephemeral
             .into_iter()
             .max_by_key(|(_, _, value)| u64::from(*value))
@@ -572,13 +586,7 @@ fn shielding_proposal(
         return Err("No transparent funds to shield".into());
     }
     let (change_strategy, input_selector) = zip317_helper();
-    wallet::propose_shielding::<
-        _,
-        _,
-        _,
-        _,
-        shardtree::error::ShardTreeError<zcash_client_sqlite::wallet::commitment_tree::Error>,
-    >(
+    wallet::propose_shielding::<_, _, _, _, TreeError>(
         db,
         &network,
         &input_selector,
@@ -588,6 +596,7 @@ fn shielding_proposal(
         account_id,
         ConfirmationsPolicy::MIN,
         CoinbaseFilter::AllTransparentOutputs,
+        MaxTransactionSize::default(),
         lock_inputs,
     )
     .map_err(|e| format!("Propose shielding: {e}"))
@@ -601,18 +610,8 @@ pub fn estimate_shield(account: &Account) -> Result<(u64, u64), String> {
     let mut db = open_wallet_db(db_path, network)?;
     let account_id = parse_account_uuid(&account.uuid)?;
     let proposal = shielding_proposal(&mut db, network, account_id, None)?;
-    let fee: u64 = proposal
-        .steps()
-        .iter()
-        .map(|s| u64::from(s.balance().fee_required()))
-        .sum();
-    let inputs: u64 = proposal
-        .steps()
-        .iter()
-        .flat_map(|s| s.transparent_inputs())
-        .map(|utxo| u64::from(utxo.txout().value()))
-        .sum();
-    Ok((inputs.saturating_sub(fee), fee))
+    let fee = proposal_fee(&proposal);
+    Ok((transparent_input_value(&proposal).saturating_sub(fee), fee))
 }
 
 /// Proposes moving the account's transparent funds into its shielded balance.
@@ -629,23 +628,18 @@ pub fn propose_shield(account: &Account) -> Result<ProposalResult<Infallible>, S
             account_id,
             Some(LockRequest::new(owner, SEND_PROPOSAL_LOCK_BLOCKS)),
         )?;
-        let fee: u64 = proposal
-            .steps()
-            .iter()
-            .map(|s| u64::from(s.balance().fee_required()))
-            .sum();
         let input_refs = proposal_input_refs(&proposal);
         if let Err(e) = proposal_locks::persist(db_path, owner, &input_refs) {
             let _ = wallet::unlock_proposal_inputs(&mut db, &proposal, owner);
             return Err(e);
         }
         Ok(ProposalResult {
+            fee_zatoshi: proposal_fee(&proposal),
             proposal,
             network,
             account_id,
             db_path: db_path.to_string(),
             owner,
-            fee_zatoshi: fee,
         })
     })
 }
@@ -673,5 +667,3 @@ pub(crate) async fn resubmit_pending_transactions(
     }
     Ok(())
 }
-
-// ======================== Public broadcast (for API layer) ========================

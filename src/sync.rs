@@ -1133,21 +1133,10 @@ async fn run_sync_impl(
         let mut tip_client = client.clone();
         let tip_fetch = tokio::spawn(async move { get_latest_block(&mut tip_client).await });
 
-        // Scan from memory. There are three reorg-adjacent signals from
-        // librustzcash that all need to land on `SyncError::Continuity`
-        // so the rewind recovery below fires:
-        //
-        //   - `ChainError::Scan(ScanError::PrevHashMismatch)` / `Scan(
-        //     ScanError::BlockHeightDiscontinuity)` — the compact blocks
-        //     we just downloaded don't chain to what we scanned last
-        //     time. Detected via `is_continuity_error()`.
-        //
-        //   - `ChainError::Wallet(SqliteClientError::BlockConflict(h))` —
-        //     `put_blocks` found an existing row for block `h` with a
-        //     different hash. Per librustzcash: "indicates that a
-        //     required rewind was not performed". Semantically identical
-        //     to a continuity error and equally recoverable via
-        //     `truncate_to_height`, so it gets the same treatment.
+        // Scan from memory. Every reorg signal from librustzcash must land
+        // on `SyncError::Continuity` so the rewind recovery below fires:
+        // scan errors for which `is_continuity_error()` holds, and
+        // `NonSequentialBlocks`.
         //
         // Any other `ChainError::Wallet(e)` is a real DB failure and
         // becomes `SyncError::Db` (Fatal). Everything else (non-scan,
@@ -1167,16 +1156,7 @@ async fn run_sync_impl(
                     let at_height = u32::from(scan_err.at_height()) as u64;
                     SyncError::continuity(at_height, scan_err.to_string())
                 }
-                ChainError::Wallet(SqliteClientError::BlockConflict(at)) => {
-                    let at_height = u32::from(at) as u64;
-                    SyncError::continuity(
-                        at_height,
-                        format!("BlockConflict at {at_height}: wallet rewind required"),
-                    )
-                }
-                ChainError::Wallet(ref wallet_err)
-                    if matches!(wallet_err, SqliteClientError::NonSequentialBlocks) =>
-                {
+                ChainError::Wallet(SqliteClientError::NonSequentialBlocks) => {
                     let at_height = u32::from(start) as u64;
                     SyncError::continuity(
                         at_height,

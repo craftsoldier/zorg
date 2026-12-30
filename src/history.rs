@@ -363,7 +363,7 @@ fn received_source_from_raw_transaction(
     raw_tx: Option<&[u8]>,
 ) -> Option<String> {
     let tx = Transaction::read(raw_tx?, BranchId::Sapling).ok()?;
-    tx.transparent_bundle()?.vin.iter().find_map(|input| {
+    tx.transparent_bundle()?.vin().iter().find_map(|input| {
         let pubkey = Sig::parse(&input.script_sig().0)
             .ok()?
             .0
