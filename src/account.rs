@@ -10,7 +10,10 @@ use zcash_client_backend::data_api::{
     chain::ChainState, Account as _, AccountBirthday, WalletRead, WalletWrite,
 };
 use zcash_client_sqlite::{wallet::init::init_wallet_db, AccountUuid};
-use zcash_keys::keys::transparent::IncomingViewingKey;
+use zcash_keys::{
+    address::UnifiedAddress,
+    keys::{transparent::IncomingViewingKey, ReceiverRequirement, UnifiedAddressRequest},
+};
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
 
@@ -169,7 +172,8 @@ pub fn ensure_database_exists(account: &Account) -> Result<(), String> {
     }
 }
 
-/// `account`'s current receiving address, read from its database.
+/// `account`'s current receiving address, read from its database: the latest one
+/// generated, without the Sapling receiver that addresses from zorg 1.0.0 have.
 pub fn current_address(account: &Account) -> Result<String, String> {
     ensure_database_exists(account)?;
     let db = open_wallet_db_for_read(&account.db_path, account.network)?;
@@ -182,9 +186,18 @@ pub fn current_address(account: &Account) -> Result<String, String> {
     let (default, _) = ufvk
         .default_address(shielded_address_request())
         .map_err(|e| format!("Failed to derive shielded address: {e}"))?;
+    let with_or_without_sapling = UnifiedAddressRequest::custom(
+        ReceiverRequirement::Require, // Orchard
+        ReceiverRequirement::Allow,   // Sapling
+        ReceiverRequirement::Omit,    // Transparent
+    )
+    .expect("valid receiver requirements");
     let last = db
-        .get_last_generated_address_matching(id, shielded_address_request())
-        .map_err(|e| format!("Failed to get last generated shielded address: {e}"))?;
+        .get_last_generated_address_matching(id, with_or_without_sapling)
+        .map_err(|e| format!("Failed to get last generated shielded address: {e}"))?
+        .and_then(|ua| {
+            UnifiedAddress::from_receivers(ua.orchard().copied(), None, None, None, None)
+        });
     Ok(last.unwrap_or(default).encode(&account.network))
 }
 
