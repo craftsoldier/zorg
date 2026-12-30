@@ -1573,14 +1573,15 @@ fn cmd_send(
                 terminal::zec(balance, 2)
             );
             let amount = terminal::ask(&question, false, Some(&fill), |amount| {
-                let max = send::max_amount(account, to)?;
-                if parse_zatoshi_amount(amount)? > max {
-                    return Err(format!(
+                let amount = parse_zatoshi_amount(amount)?;
+                match send::max_amount(account, to) {
+                    Ok(max) if amount > max => Err(format!(
                         "You can send at most {} {unit} after the fee",
                         terminal::zec(max, 0)
-                    ));
+                    )),
+                    // The maximum can be too large for one transaction when `amount` isn't.
+                    _ => send::estimate_fee(account, to, amount, None).map(drop),
                 }
-                Ok(())
             })?;
             parse_zatoshi_amount(&amount)?
         }
