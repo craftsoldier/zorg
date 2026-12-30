@@ -510,8 +510,9 @@ pub fn delete_account(
         .execute("DELETE FROM accounts WHERE uuid = ?1", [&account.uuid])
         .map_err(|e| format!("Could not update database index: {e}"))?;
     // Dropping `index` without COMMIT keeps the row when cleanup fails.
-    delete_secret()?;
+    // The phrase goes last, so a failure never leaves wallet files without it.
     remove_wallet_files(db_path)?;
+    delete_secret()?;
     index
         .execute_batch("COMMIT")
         .map_err(|e| format!("Could not update database index: {e}"))
@@ -631,6 +632,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("wallet.db");
         let db_path_str = db_path.to_str().unwrap();
+        std::fs::File::create(&db_path).unwrap();
 
         let phrase = generate_mnemonic();
         let seed = mnemonic_to_seed(&phrase).unwrap();
@@ -655,6 +657,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("wallet.db");
         let db_path_str = db_path.to_str().unwrap();
+        std::fs::File::create(&db_path).unwrap();
 
         let phrase = generate_mnemonic();
         let seed = mnemonic_to_seed(&phrase).unwrap();
@@ -690,6 +693,7 @@ mod tests {
         ensure_private_wallet_dir(root.path()).unwrap();
         let db = root.path().join("wallet.db");
         let db_str = db.to_str().unwrap();
+        std::fs::File::create(&db).unwrap();
         let seed = mnemonic_to_seed(&generate_mnemonic()).unwrap();
         let created =
             init_db_and_create_account(db_str, WalletNetwork::Regtest, &seed, None, "A").unwrap();

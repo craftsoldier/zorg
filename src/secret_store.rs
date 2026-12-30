@@ -127,6 +127,7 @@ mod tests {
     fn stored_phrase_round_trips_through_production_read_path() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("regtest.db");
+        std::fs::File::create(&db).unwrap();
         let db = db.to_str().unwrap();
         let phrase = keys::generate_mnemonic();
         let seed = keys::mnemonic_to_seed(&phrase).unwrap();

@@ -555,7 +555,7 @@ pub fn wait_for(label: &str) -> Result<(), String> {
 /// Puts `text` on the macOS clipboard.
 pub fn copy(text: &str) -> Result<(), String> {
     use std::io::Write;
-    let mut child = std::process::Command::new("pbcopy")
+    let mut child = std::process::Command::new("/usr/bin/pbcopy")
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not copy: {e}"))?;
