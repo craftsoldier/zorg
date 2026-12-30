@@ -861,8 +861,6 @@ async fn run_sync_impl(
             .map_err(|e| SyncError::db(format!("update_chain_tip: {e}")))
     })?;
 
-    crate::send::recover_previous_process(db_data_path, network).map_err(SyncError::db)?;
-
     refresh_utxos(&mut client, &mut db).await?;
 
     // 2.5. Resubmit eligible unmined wallet txs now that we know the

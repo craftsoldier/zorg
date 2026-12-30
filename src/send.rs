@@ -19,12 +19,11 @@ use zcash_client_backend::{
         wallet::{
             self, create_proposed_transactions, ConfirmationsPolicy, LockRequest, SpendingKeys,
         },
-        Account as _, CoinbaseFilter, MaxSpendMode, OutputLockStore, TransparentKeyOrigin,
-        WalletRead,
+        Account as _, CoinbaseFilter, MaxSpendMode, TransparentKeyOrigin, WalletRead,
     },
     fees::{zip317::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy, StandardFeeRule},
     proposal::{MaxTransactionSize, Proposal, ProposalError},
-    wallet::{LockOwner, OutputRef, OvkPolicy},
+    wallet::{LockOwner, OvkPolicy},
     zip321::{Payment, TransactionRequest},
 };
 use zcash_client_sqlite::{util::SystemClock, AccountUuid, ReceivedNoteId};
@@ -42,16 +41,18 @@ use crate::db::{open_readonly_conn, open_wallet_db, with_wallet_db_write_lock, W
 use crate::network::WalletNetwork;
 
 mod broadcast;
-mod proposal_locks;
-
-pub(crate) use proposal_locks::recover_previous_process;
 
 pub type WalletFeeRule = StandardFeeRule;
 
 type TreeError =
     shardtree::error::ShardTreeError<zcash_client_sqlite::wallet::commitment_tree::Error>;
 
-const SEND_PROPOSAL_LOCK_BLOCKS: u32 = 40;
+/// How long a proposal's inputs stay locked if zorg stops before building its
+/// transaction. Once the transaction is stored, its inputs are spent and unlocked.
+const SEND_PROPOSAL_LOCK_BLOCKS: u32 = 5;
+
+/// How long a transaction can still be mined, the default in ZIP 203.
+const TX_EXPIRY_BLOCKS: u32 = 40;
 
 const SAPLING_FUNDS_NEEDED: &str =
     "This is a Sapling address, which can only be paid from Sapling \
@@ -184,31 +185,7 @@ pub(super) async fn live_send_expiry_height(
         .await
         .map_err(|e| format!("Get tip: {e}"))?;
     let tip_h = BlockHeight::from_u32(u32::try_from(tip.height).unwrap_or(0));
-    Ok(std::cmp::max(tip_h, min_target) + SEND_PROPOSAL_LOCK_BLOCKS)
-}
-
-pub(super) fn proposal_input_refs<N>(proposal: &Proposal<WalletFeeRule, N>) -> Vec<OutputRef> {
-    proposal
-        .steps()
-        .iter()
-        .flat_map(|step| {
-            step.shielded_inputs()
-                .into_iter()
-                .flat_map(|inputs| {
-                    inputs.notes().iter().map(|note| {
-                        OutputRef::new(
-                            *note.txid(),
-                            PoolType::Shielded(note.note().pool()),
-                            u32::from(note.output_index()),
-                        )
-                    })
-                })
-                .chain(step.transparent_inputs().iter().map(|utxo| {
-                    let op = utxo.outpoint();
-                    OutputRef::new(TxId::from_bytes(*op.hash()), PoolType::TRANSPARENT, op.n())
-                }))
-        })
-        .collect()
+    Ok(std::cmp::max(tip_h, min_target) + TX_EXPIRY_BLOCKS)
 }
 
 /// Whether a payment to `to` is delivered as a Sapling output, which since NU8
@@ -312,11 +289,6 @@ pub fn propose_send(
             memo_str,
             Some(LockRequest::new(owner, SEND_PROPOSAL_LOCK_BLOCKS)),
         )?;
-        let input_refs = proposal_input_refs(&proposal);
-        if let Err(e) = proposal_locks::persist(db_path, owner, &input_refs) {
-            let _ = wallet::unlock_proposal_inputs(&mut db, &proposal, owner);
-            return Err(e);
-        }
 
         Ok(ProposalResult {
             fee_zatoshi: proposal_fee(&proposal),
@@ -394,17 +366,17 @@ pub fn max_amount(account: &Account, to_address: &str) -> Result<u64, String> {
 
 // ======================== Execute ========================
 
-/// Forgets `stored`'s lock record, first unlocking its inputs when `release_inputs`.
-fn finish_proposal<N>(stored: &ProposalResult<N>, release_inputs: bool) -> Result<(), String> {
-    if !release_inputs {
-        return proposal_locks::remove(&stored.db_path, stored.owner);
-    }
-    with_wallet_db_write_lock("sync.unlock_proposal", || {
+/// Unlocks the inputs of a proposal that won't be sent. If that fails, or zorg
+/// stops first, the locks expire after [`SEND_PROPOSAL_LOCK_BLOCKS`].
+fn release_inputs<N>(stored: &ProposalResult<N>) {
+    let result = with_wallet_db_write_lock("send.release_inputs", || {
         let mut db = open_wallet_db(&stored.db_path, stored.network)?;
         wallet::unlock_proposal_inputs(&mut db, &stored.proposal, stored.owner)
-            .map_err(|e| format!("Unlock abandoned send proposal inputs: {e}"))?;
-        proposal_locks::remove(&stored.db_path, stored.owner)
-    })
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = result {
+        log::warn!("send: failed to unlock the proposal's inputs: {e}");
+    }
 }
 
 pub async fn execute_proposal_with_seed_loader<F, N: std::fmt::Display>(
@@ -416,9 +388,8 @@ pub async fn execute_proposal_with_seed_loader<F, N: std::fmt::Display>(
 where
     F: FnOnce(WalletNetwork, AccountUuid) -> Result<SecretVec<u8>, String>,
 {
-    let seed = load_seed(stored.network, stored.account_id).inspect_err(|_| {
-        let _ = finish_proposal(&stored, true);
-    })?;
+    let seed =
+        load_seed(stored.network, stored.account_id).inspect_err(|_| release_inputs(&stored))?;
     execute_stored(client, stored, seed, on_broadcast).await
 }
 
@@ -433,9 +404,7 @@ async fn execute_stored<N: std::fmt::Display>(
     let min_target = BlockHeight::from(stored.proposal.min_target_height());
     let live_expiry = live_send_expiry_height(client, min_target)
         .await
-        .inspect_err(|_| {
-            let _ = finish_proposal(&stored, true);
-        })?;
+        .inspect_err(|_| release_inputs(&stored))?;
 
     let create_result = with_wallet_db_write_lock("send.execute", || {
         let mut db = open_wallet_db(db_path, network)?;
@@ -446,12 +415,6 @@ async fn execute_stored<N: std::fmt::Display>(
         if send_proposal_is_expired(min_target, BlockHeight::from(target_h)) {
             return Err("Proposal expired".into());
         }
-        db.lock_outputs(
-            &proposal_input_refs(&stored.proposal),
-            stored.owner,
-            live_expiry,
-        )
-        .map_err(|e| format!("Relock: {e:?}"))?;
 
         let account = db
             .get_account(stored.account_id)
@@ -512,16 +475,7 @@ async fn execute_stored<N: std::fmt::Display>(
         Ok::<_, String>(txids)
     });
 
-    let txids = match create_result {
-        Ok(txids) => {
-            let _ = finish_proposal(&stored, false);
-            txids
-        }
-        Err(e) => {
-            let _ = finish_proposal(&stored, true);
-            return Err(e);
-        }
-    };
+    let txids = create_result.inspect_err(|_| release_inputs(&stored))?;
 
     // Broadcast
     on_broadcast();
@@ -640,11 +594,6 @@ pub fn propose_shield(account: &Account) -> Result<ProposalResult<Infallible>, S
             account_id,
             Some(LockRequest::new(owner, SEND_PROPOSAL_LOCK_BLOCKS)),
         )?;
-        let input_refs = proposal_input_refs(&proposal);
-        if let Err(e) = proposal_locks::persist(db_path, owner, &input_refs) {
-            let _ = wallet::unlock_proposal_inputs(&mut db, &proposal, owner);
-            return Err(e);
-        }
         Ok(ProposalResult {
             fee_zatoshi: proposal_fee(&proposal),
             proposal,
