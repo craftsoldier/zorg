@@ -2,13 +2,12 @@ use std::fmt;
 
 use nonempty::NonEmpty;
 use rusqlite::{params, OptionalExtension};
-use shardtree::error::{InsertionError, ShardTreeError};
 use tonic::transport::Channel;
 use zcash_client_backend::data_api::{
     chain::{self, error::Error as ChainError, scan_cached_blocks},
     scanning::{ScanPriority, ScanRange},
     wallet::ConfirmationsPolicy,
-    AccountBirthday, WalletCommitmentTrees, WalletRead, WalletWrite,
+    AccountBirthday, WalletRead, WalletWrite,
 };
 use zcash_client_sqlite::error::SqliteClientError;
 use zcash_primitives::block::BlockHash;
@@ -177,11 +176,6 @@ const SYNC_IN_PROGRESS_KEY: &str = "sync_in_progress";
 const LAST_COMPLETED_SYNC_AT_KEY: &str = "last_completed_sync_at";
 const WITNESS_CHECK_VERSION_KEY: &str = "witness_check_version";
 type SyncCompletionMeta = (Option<u64>, Option<bool>);
-// `truncate_to_chain_state` only injects a canonical frontier when the requested
-// height is below the retained checkpoint window. Start at the pruning depth
-// and escalate so corrupted anchor checkpoints do not survive the repair.
-const ANCHOR_ROOT_REPAIR_REWIND_DISTANCES: [u32; 3] = [100, 1000, 10_000];
-
 fn batch_size_for_range(base_batch_size: u32, start: BlockHeight) -> u32 {
     let start = u32::from(start);
     if start >= SANDBLASTING_END {
@@ -586,164 +580,27 @@ fn queue_witness_repairs_if_needed(
     Ok(Some(pending_blocks))
 }
 
-async fn repair_anchor_root_mismatch_if_needed(
+/// The chain state after block `height`: empty below Sapling activation,
+/// otherwise the one the server reports.
+async fn chain_state_at(
     client: &mut CompactTxStreamerClient<Channel>,
-    db: &mut WalletDatabase,
-    current_tip_height: u64,
-    repair_passes_this_run: &mut u32,
-) -> Result<Option<u64>, SyncError> {
-    let Some((target_height, anchor_height)) = db
-        .get_target_and_anchor_heights(ConfirmationsPolicy::default().trusted())
-        .map_err(|e| SyncError::db(format!("get_target_and_anchor_heights: {e}")))?
-    else {
-        return Ok(None);
-    };
-    // A height-0 anchor is the empty birthday tree, and lightwalletd reads height 0 as unset.
-    if u32::from(anchor_height) == 0 {
-        return Ok(None);
+    network: WalletNetwork,
+    height: BlockHeight,
+) -> Result<chain::ChainState, SyncError> {
+    if should_use_empty_chain_state(&network, height + 1)? {
+        return Ok(chain::ChainState::empty(height, BlockHash([0u8; 32])));
     }
-
-    let local_sapling = db
-        .with_sapling_tree_mut(|tree| tree.root_at_checkpoint_id(&anchor_height))
-        .map_err(|e| SyncError::db(format!("sapling root at {anchor_height}: {e}")))?;
-    let local_orchard = db
-        .with_orchard_tree_mut(|tree| tree.root_at_checkpoint_id(&anchor_height))
-        .map_err(|e| SyncError::db(format!("orchard root at {anchor_height}: {e}")))?;
-    let local_ironwood = db
-        .with_ironwood_tree_mut(|tree| tree.root_at_checkpoint_id(&anchor_height))
-        .map_err(|e| SyncError::db(format!("ironwood root at {anchor_height}: {e}")))?;
-
-    let anchor_chain_state = get_tree_state(client, u32::from(anchor_height) as u64)
+    let state = get_tree_state(client, u64::from(height))
         .await?
         .to_chain_state()
-        .map_err(|e| SyncError::parse(format!("parse anchor tree state: {e}")))?;
-    if anchor_chain_state.block_height() != anchor_height {
-        return Err(SyncError::parse(format!(
-            "lightwalletd returned tree state for height {}, requested {anchor_height}",
-            anchor_chain_state.block_height(),
+        .map_err(|e| SyncError::parse(format!("parse tree state at {height}: {e}")))?;
+    if state.block_height() != height {
+        return Err(SyncError::other(format!(
+            "lightwalletd returned the tree state for height {}, not {height}",
+            state.block_height(),
         )));
     }
-
-    let canonical_sapling = anchor_chain_state.final_sapling_tree().root();
-    let canonical_orchard = anchor_chain_state.final_orchard_tree().root();
-    let canonical_ironwood = anchor_chain_state.final_ironwood_tree().root();
-    let ironwood_roots_match =
-        local_ironwood.as_ref().and_then(|root| root.as_ref()) == Some(&canonical_ironwood);
-    if local_sapling.as_ref() == Some(&canonical_sapling)
-        && local_orchard.as_ref() == Some(&canonical_orchard)
-        && ironwood_roots_match
-    {
-        return Ok(None);
-    }
-
-    let start_idx = usize::try_from(*repair_passes_this_run).unwrap_or(usize::MAX);
-    let mut last_root_conflict = None;
-    for rewind_distance in ANCHOR_ROOT_REPAIR_REWIND_DISTANCES
-        .iter()
-        .copied()
-        .skip(start_idx)
-    {
-        *repair_passes_this_run += 1;
-        let repair_height = anchor_height.saturating_sub(rewind_distance);
-        let repair_chain_state = get_tree_state(client, u32::from(repair_height) as u64)
-            .await?
-            .to_chain_state()
-            .map_err(|e| SyncError::parse(format!("parse repair tree state: {e}")))?;
-        if repair_chain_state.block_height() != repair_height {
-            return Err(SyncError::parse(format!(
-                "lightwalletd returned tree state for height {}, requested {repair_height}",
-                repair_chain_state.block_height(),
-            )));
-        }
-
-        log::warn!(
-            "sync: anchor root mismatch at {anchor_height} \
-             (target={}, repair_height={repair_height}, pass {}/{}); \
-             local_sapling={:?}, canonical_sapling={:?}, local_orchard={:?}, \
-             canonical_orchard={:?}, local_ironwood={:?}, canonical_ironwood={:?}; \
-             rewinding to canonical chain state",
-            u32::from(target_height),
-            *repair_passes_this_run,
-            ANCHOR_ROOT_REPAIR_REWIND_DISTANCES.len(),
-            local_sapling,
-            canonical_sapling,
-            local_orchard,
-            canonical_orchard,
-            local_ironwood,
-            canonical_ironwood,
-        );
-
-        let current_tip = BlockHeight::from_u32(current_tip_height as u32);
-        let attempt_result = with_wallet_db_write_lock(
-            "sync_engine.truncate_to_chain_state.anchor_root_mismatch",
-            || -> Result<Result<Vec<ScanRange>, String>, SyncError> {
-                match db.truncate_to_chain_state(repair_chain_state.clone()) {
-                    Ok(()) => {}
-                    Err(e) if is_commitment_tree_root_conflict(&e) => {
-                        return Ok(Err(format!("{e}")));
-                    }
-                    Err(e) => {
-                        return Err(SyncError::db(format!(
-                            "truncate_to_chain_state({repair_height}): {e}"
-                        )));
-                    }
-                }
-                db.update_chain_tip(current_tip).map_err(|e| {
-                    SyncError::db(format!(
-                        "update_chain_tip({current_tip_height}) after anchor root repair: {e}"
-                    ))
-                })?;
-                db.suggest_scan_ranges()
-                    .map_err(|e| {
-                        SyncError::db(format!("suggest_scan_ranges after anchor root repair: {e}"))
-                    })
-                    .map(Ok)
-            },
-        )?;
-
-        let post_rewind_ranges = match attempt_result {
-            Ok(ranges) => ranges,
-            Err(conflict) => {
-                log::warn!(
-                    "sync: anchor root repair at {repair_height} conflicted \
-                     with an existing tree root; trying a deeper repair if available ({conflict})",
-                );
-                last_root_conflict = Some(conflict);
-                continue;
-            }
-        };
-
-        let pending_blocks = pending_scan_blocks(&post_rewind_ranges);
-        let first_pending =
-            first_pending_scan_range(&post_rewind_ranges).unwrap_or_else(|| "none".into());
-        log::info!(
-            "sync: anchor root repair queued {pending_blocks} block(s) \
-             (first_pending={first_pending})",
-        );
-
-        let anchor_height_u64 = u32::from(anchor_height) as u64;
-        if pending_blocks == 0 && anchor_height_u64 < current_tip_height {
-            return Err(SyncError::continuity(
-                current_tip_height,
-                format!(
-                    "anchor root repair at {anchor_height} produced no pending scan \
-                     ranges, but lightwalletd tip is {current_tip_height}"
-                ),
-            ));
-        }
-
-        return Ok(Some(pending_blocks));
-    }
-
-    Err(SyncError::db(format!(
-        "sync completion blocked: anchor root repair budget exhausted \
-         after {} pass(es) at anchor {anchor_height}{}",
-        ANCHOR_ROOT_REPAIR_REWIND_DISTANCES.len(),
-        last_root_conflict
-            .as_deref()
-            .map(|e| format!("; last root conflict: {e}"))
-            .unwrap_or_default(),
-    )))
+    Ok(state)
 }
 
 // ==================== Main sync ====================
@@ -891,7 +748,6 @@ async fn run_sync_impl(
     let mut verify_rewinds_this_run: u32 = 0;
     let mut main_rewinds_this_run: u32 = 0;
     let mut witness_repair_passes_this_run: u32 = 0;
-    let mut anchor_root_repair_passes_this_run: u32 = 0;
 
     // Phase-transition markers used only for logging. Progress through the
     // scan queue is implicitly ordered by `ScanPriority::Verify` >
@@ -914,7 +770,7 @@ async fn run_sync_impl(
     type PrefetchResult = Result<
         (
             crate::sync::block_source::MemoryBlockSource,
-            zcash_client_backend::proto::service::TreeState,
+            chain::ChainState,
         ),
         SyncError,
     >;
@@ -944,14 +800,6 @@ async fn run_sync_impl(
                     &mut witness_repair_passes_this_run,
                 )?
                 .is_some()
-                    || repair_anchor_root_mismatch_if_needed(
-                        &mut client,
-                        &mut db,
-                        current_tip_height,
-                        &mut anchor_root_repair_passes_this_run,
-                    )
-                    .await?
-                    .is_some()
                 {
                     prefetch = None;
                     continue;
@@ -984,9 +832,6 @@ async fn run_sync_impl(
 
         let start = range.block_range().start;
         let range_end = range.block_range().end;
-        let frontier_height = u32::from(start)
-            .checked_sub(1)
-            .ok_or_else(|| SyncError::other("scan range starts before a usable frontier"))?;
         // Adaptive batch size: shrink to BATCH_SIZE_SANDBLASTING
         // when the current range overlaps the known Zcash mainnet
         // sandblasting attack window. These blocks contain an
@@ -1020,16 +865,16 @@ async fn run_sync_impl(
 
         // Download blocks into memory — or use the prefetched data
         // from the previous iteration if it matches this batch.
-        let (block_source, prefetched_tree_state) = if let Some(mut pf) = prefetch.take() {
+        let (block_source, prefetched_state) = if let Some(mut pf) = prefetch.take() {
             if pf.start == start && pf.end == end {
                 match pf.task.join_next().await {
-                    Some(Ok(Ok((bs, ts)))) => {
+                    Some(Ok(Ok((bs, state)))) => {
                         log::debug!(
                             "sync: using prefetched blocks for {}-{}",
                             u32::from(start),
                             u32::from(end) - 1,
                         );
-                        (bs, Some(ts))
+                        (bs, Some(state))
                     }
                     Some(Ok(Err(e))) => {
                         log::warn!("sync: prefetch failed ({e}), downloading fresh");
@@ -1081,9 +926,8 @@ async fn run_sync_impl(
                 let mut task = tokio::task::JoinSet::new();
                 task.spawn(async move {
                     let blocks = download_blocks(&mut pf_client, pf_start, pf_end - 1).await?;
-                    let tree_state =
-                        get_tree_state(&mut pf_client, u32::from(pf_start - 1) as u64).await?;
-                    Ok((blocks, tree_state))
+                    let from_state = chain_state_at(&mut pf_client, network, pf_start - 1).await?;
+                    Ok((blocks, from_state))
                 });
                 prefetch = Some(Prefetch {
                     start: pf_start,
@@ -1102,22 +946,10 @@ async fn run_sync_impl(
         // Fetch and validate the frontier before projecting the checkpoints
         // this batch will create. `update_tree` inserts this exact height as a
         // checkpoint before any compact-block commitments.
-        let from_state = if let Some(ts) = prefetched_tree_state {
-            ts.to_chain_state()
-                .map_err(|e| SyncError::parse(format!("parse tree state: {e}")))?
-        } else if should_use_empty_chain_state(&network, start)? {
-            chain::ChainState::empty(start - 1, BlockHash([0u8; 32]))
-        } else {
-            let ts = get_tree_state(&mut client, u32::from(start - 1) as u64).await?;
-            ts.to_chain_state()
-                .map_err(|e| SyncError::parse(format!("parse tree state: {e}")))?
+        let from_state = match prefetched_state {
+            Some(state) => state,
+            None => chain_state_at(&mut client, network, start - 1).await?,
         };
-        if u32::from(from_state.block_height()) != frontier_height {
-            return Err(SyncError::other(format!(
-                "downloaded tree state height {} does not match scan frontier {frontier_height}",
-                u32::from(from_state.block_height()),
-            )));
-        }
 
         // Fetch the tip for the post-batch resubmit pass while the scan runs.
         let mut tip_client = client.clone();
@@ -1188,63 +1020,34 @@ async fn run_sync_impl(
                     );
                     return Err(sync_err);
                 }
-                let requested_rewind_height = at_height.saturating_sub(REWIND_DISTANCE);
                 *current_rewinds += 1;
-                // Truncate to exactly the requested height. When the wallet holds
-                // no checkpoint there (for example below its birthday), the server's
-                // tree state at that height becomes the new checkpoint.
-                let actual_rewind_height = BlockHeight::from_u32(requested_rewind_height as u32);
-                let chain_state =
-                    if should_use_empty_chain_state(&network, actual_rewind_height + 1)? {
-                        chain::ChainState::empty(actual_rewind_height, BlockHash([0u8; 32]))
-                    } else {
-                        get_tree_state(&mut client, requested_rewind_height)
-                            .await?
-                            .to_chain_state()
-                            .map_err(|e| SyncError::parse(format!("parse tree state: {e}")))?
-                    };
-                with_wallet_db_write_lock("sync_engine.truncate_to_chain_state", || {
+                let rewind_height =
+                    BlockHeight::from_u32(at_height.saturating_sub(REWIND_DISTANCE) as u32);
+                let chain_state = chain_state_at(&mut client, network, rewind_height).await?;
+                let current_tip = BlockHeight::from_u32(current_tip_height as u32);
+                let ranges = with_wallet_db_write_lock("sync_engine.rewind", || {
                     db.truncate_to_chain_state(chain_state).map_err(|e| {
-                        SyncError::db(format!(
-                            "truncate_to_chain_state({requested_rewind_height}): {e}"
-                        ))
+                        SyncError::db(format!("truncate_to_chain_state({rewind_height}): {e}"))
+                    })?;
+                    db.update_chain_tip(current_tip).map_err(|e| {
+                        SyncError::db(format!("update_chain_tip after rewind: {e}"))
+                    })?;
+                    db.suggest_scan_ranges().map_err(|e| {
+                        SyncError::db(format!("suggest_scan_ranges after rewind: {e}"))
                     })
                 })?;
-                let current_tip = BlockHeight::from_u32(current_tip_height as u32);
-                let post_rewind_ranges = with_wallet_db_write_lock(
-                    "sync_engine.update_chain_tip.after_rewind",
-                    || -> Result<Vec<ScanRange>, SyncError> {
-                        db.update_chain_tip(current_tip).map_err(|e| {
-                            SyncError::db(format!(
-                                "update_chain_tip({current_tip_height}) after rewind: {e}"
-                            ))
-                        })?;
-                        db.suggest_scan_ranges().map_err(|e| {
-                            SyncError::db(format!("suggest_scan_ranges after rewind: {e}"))
-                        })
-                    },
-                )?;
-                let post_rewind_pending = pending_scan_blocks(&post_rewind_ranges);
-                let first_pending =
-                    first_pending_scan_range(&post_rewind_ranges).unwrap_or_else(|| "none".into());
-                let summary = wallet_scan_heights(&db).map_err(SyncError::db)?;
-                let actual_rewind_height_u64 = u32::from(actual_rewind_height) as u64;
+                let pending_blocks = pending_scan_blocks(&ranges);
                 log::info!(
-                    "sync: {phase_name} rewound to {actual_rewind_height} \
-                     after reorg (requested={requested_rewind_height}, \
-                     distance={REWIND_DISTANCE}, attempt {}/{}); \
-                     post_rewind_pending={post_rewind_pending}, first_pending={first_pending}, \
-                     summary={summary:?}; restarting scan loop",
+                    "sync: {phase_name} rewound to {rewind_height} \
+                     (attempt {}/{MAX_REWINDS_PER_RUN}); {pending_blocks} block(s) to scan",
                     *current_rewinds,
-                    MAX_REWINDS_PER_RUN,
                 );
-                if actual_rewind_height_u64 < current_tip_height && post_rewind_pending == 0 {
+                if pending_blocks == 0 && rewind_height < current_tip {
                     return Err(SyncError::continuity(
                         current_tip_height,
                         format!(
-                            "post-rewind scan queue empty after rewinding to \
-                             {actual_rewind_height_u64}, but lightwalletd tip is \
-                             {current_tip_height}"
+                            "nothing to scan after rewinding to {rewind_height}, \
+                             but the tip is {current_tip}"
                         ),
                     ));
                 }
@@ -1363,13 +1166,6 @@ fn open_db(path: &str, network: WalletNetwork) -> Result<WalletDatabase, SyncErr
         .map_err(|e| SyncError::db(format!("DB open: {e}")))
 }
 
-fn is_commitment_tree_root_conflict(err: &SqliteClientError) -> bool {
-    matches!(
-        err,
-        SqliteClientError::CommitmentTree(ShardTreeError::Insert(InsertionError::Conflict(_)))
-    )
-}
-
 fn should_use_empty_chain_state(
     network: &WalletNetwork,
     start: BlockHeight,
@@ -1408,31 +1204,4 @@ pub async fn fetch_birthday(
     }
     AccountBirthday::from_treestate(tree_state, None)
         .map_err(|e| format!("Could not read the tree state before birthday {height}: {e}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn commitment_tree_root_conflict_is_recognised() {
-        use incrementalmerkletree::{Address, Level};
-
-        let conflict = SqliteClientError::CommitmentTree(ShardTreeError::Insert(
-            InsertionError::Conflict(Address::from_parts(Level::new(7), 391_096)),
-        ));
-        assert!(is_commitment_tree_root_conflict(&conflict));
-
-        let out_of_range =
-            SqliteClientError::CommitmentTree(ShardTreeError::Insert(InsertionError::OutOfRange(
-                incrementalmerkletree::Position::from(0),
-                incrementalmerkletree::Position::from(1)..incrementalmerkletree::Position::from(2),
-            )));
-        assert!(!is_commitment_tree_root_conflict(&out_of_range));
-
-        let block_conflict = SqliteClientError::BlockConflict(
-            zcash_protocol::consensus::BlockHeight::from_u32(2_500_000),
-        );
-        assert!(!is_commitment_tree_root_conflict(&block_conflict));
-    }
 }
