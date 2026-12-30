@@ -264,7 +264,12 @@ fn run_in(root: std::path::PathBuf, args: Args) -> Result<(), String> {
     let server = |net: WalletNetwork| lwd.clone().or_else(|| saved.server(net));
     let mut unavailable = 0;
     for account in &accounts {
-        if let Err(e) = zorg::account::ensure_database_exists(account) {
+        // Everything below reads these databases with the current schema.
+        let ready = zorg::account::ensure_database_exists(account).and_then(|()| {
+            zorg::account::ensure_db_migrated_once(&account.db_path, account.network)
+                .map_err(|e| format!("{:?}: {e}", account.name))
+        });
+        if let Err(e) = ready {
             eprintln!("{e}");
             unavailable += 1;
         }
