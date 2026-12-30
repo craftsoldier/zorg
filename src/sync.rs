@@ -52,8 +52,8 @@ pub enum SyncError {
     /// retry path is the right response.
     Network(String),
 
-    /// Local SQLite / `WalletDb` failure. Usually non-retryable (permissions,
-    /// disk full, schema corruption) — propagate up and let the caller decide.
+    /// Local SQLite / `WalletDb` failure. Retried, because another connection
+    /// may only be holding the database for a moment.
     Db(String),
 
     /// Serialization / deserialization failure for a compact block, tree
@@ -117,12 +117,16 @@ impl SyncError {
         SyncError::Other(msg.into())
     }
 
-    /// Whether another sync attempt may succeed: network and unclassified
-    /// failures, and a reorg whose rewind budget ran out in this attempt.
+    /// Whether another sync attempt may succeed: network, database and
+    /// unclassified failures, and a reorg whose rewind budget ran out in this
+    /// attempt.
     pub(crate) fn is_transient(&self) -> bool {
         matches!(
             self,
-            SyncError::Network(_) | SyncError::Other(_) | SyncError::Continuity { .. }
+            SyncError::Network(_)
+                | SyncError::Db(_)
+                | SyncError::Other(_)
+                | SyncError::Continuity { .. }
         )
     }
 }
@@ -678,11 +682,6 @@ async fn repair_anchor_root_mismatch_if_needed(
                     Err(e) if is_commitment_tree_root_conflict(&e) => {
                         return Ok(Err(format!("{e}")));
                     }
-                    Err(e) if is_sqlite_lock_contention(&e) => {
-                        return Err(SyncError::other(format!(
-                            "truncate_to_chain_state({repair_height}): SQLite lock contention: {e}"
-                        )));
-                    }
                     Err(e) => {
                         return Err(SyncError::db(format!(
                             "truncate_to_chain_state({repair_height}): {e}"
@@ -858,15 +857,8 @@ async fn run_sync_impl(
     log::info!("sync: chain tip = {}", tip.height);
 
     with_wallet_db_write_lock("sync_engine.update_chain_tip.initial", || {
-        db.update_chain_tip(tip_height).map_err(|e| {
-            if is_sqlite_lock_contention(&e) {
-                SyncError::other(format!(
-                    "update_chain_tip: transient SQLite lock contention: {e}"
-                ))
-            } else {
-                SyncError::db(format!("update_chain_tip: {e}"))
-            }
-        })
+        db.update_chain_tip(tip_height)
+            .map_err(|e| SyncError::db(format!("update_chain_tip: {e}")))
     })?;
 
     crate::send::recover_previous_process(db_data_path, network).map_err(SyncError::db)?;
@@ -1138,10 +1130,9 @@ async fn run_sync_impl(
         // scan errors for which `is_continuity_error()` holds, and
         // `NonSequentialBlocks`.
         //
-        // Any other `ChainError::Wallet(e)` is a real DB failure and
-        // becomes `SyncError::Db` (Fatal). Everything else (non-scan,
-        // non-wallet — e.g. block-source errors, unrecognised scan
-        // variants) becomes `SyncError::Other` (retry-with-backoff).
+        // Any other `ChainError::Wallet(e)` becomes `SyncError::Db`.
+        // Everything else (non-scan, non-wallet — e.g. block-source errors,
+        // unrecognised scan variants) becomes `SyncError::Other`.
         let scan_result = with_wallet_db_write_lock("sync_engine.retain_and_scan_blocks", || {
             scan_cached_blocks(
                 &network,
@@ -1165,17 +1156,7 @@ async fn run_sync_impl(
                         ),
                     )
                 }
-                ChainError::Wallet(wallet_err) => {
-                    // Transient SQLite lock contention (e.g. another wallet
-                    // connection holds a write lock) must retry, not bail out.
-                    // Everything else is treated as genuine DB failure and
-                    // goes Fatal via the per-category retry policy.
-                    if is_sqlite_lock_contention(&wallet_err) {
-                        SyncError::other(format!("scan: SQLite lock contention: {wallet_err}"))
-                    } else {
-                        SyncError::db(format!("scan wallet: {wallet_err}"))
-                    }
-                }
+                ChainError::Wallet(e) => SyncError::db(format!("scan wallet: {e}")),
                 other => SyncError::other(format!("scan: {other}")),
             })
         });
@@ -1226,15 +1207,9 @@ async fn run_sync_impl(
                     };
                 with_wallet_db_write_lock("sync_engine.truncate_to_chain_state", || {
                     db.truncate_to_chain_state(chain_state).map_err(|e| {
-                        if is_sqlite_lock_contention(&e) {
-                            SyncError::other(format!(
-                                "truncate_to_chain_state({requested_rewind_height}): SQLite lock contention: {e}"
-                            ))
-                        } else {
-                            SyncError::db(format!(
-                                "truncate_to_chain_state({requested_rewind_height}): {e}"
-                            ))
-                        }
+                        SyncError::db(format!(
+                            "truncate_to_chain_state({requested_rewind_height}): {e}"
+                        ))
                     })
                 })?;
                 let current_tip = BlockHeight::from_u32(current_tip_height as u32);
@@ -1390,30 +1365,6 @@ fn open_db(path: &str, network: WalletNetwork) -> Result<WalletDatabase, SyncErr
         .map_err(|e| SyncError::db(format!("DB open: {e}")))
 }
 
-/// Returns `true` when `err` wraps a transient SQLite lock-contention
-/// primary code (`SQLITE_BUSY` or `SQLITE_LOCKED`). These are not
-/// corruption — they fire when another connection currently holds a
-/// write lock on the wallet DB. The wallet opens separate connections
-/// for balance queries, the send flow, and the sync loop itself, so
-/// this condition is reachable in normal operation and must be
-/// classified as transient (retry-with-backoff) rather than fatal.
-///
-/// Extended codes (`SQLITE_BUSY_RECOVERY`, `SQLITE_BUSY_SNAPSHOT`,
-/// `SQLITE_BUSY_TIMEOUT`, `SQLITE_LOCKED_SHAREDCACHE`,
-/// `SQLITE_LOCKED_VTAB`) are all rolled up into the two primary codes
-/// by `rusqlite`, so matching on `ErrorCode::DatabaseBusy` /
-/// `DatabaseLocked` catches all of them.
-fn is_sqlite_lock_contention(err: &SqliteClientError) -> bool {
-    if let SqliteClientError::DbError(rusqlite::Error::SqliteFailure(inner, _)) = err {
-        matches!(
-            inner.code,
-            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
-        )
-    } else {
-        false
-    }
-}
-
 fn is_commitment_tree_root_conflict(err: &SqliteClientError) -> bool {
     matches!(
         err,
@@ -1464,48 +1415,6 @@ pub async fn fetch_birthday(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sqlite_lock_contention_is_recognised() {
-        use rusqlite::ffi;
-
-        // DatabaseBusy → transient
-        let busy = SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
-            ffi::Error::new(ffi::SQLITE_BUSY),
-            Some("database is locked".into()),
-        ));
-        assert!(is_sqlite_lock_contention(&busy));
-
-        // DatabaseLocked → transient
-        let locked = SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
-            ffi::Error::new(ffi::SQLITE_LOCKED),
-            Some("database table is locked".into()),
-        ));
-        assert!(is_sqlite_lock_contention(&locked));
-
-        // SQLITE_CORRUPT → NOT transient (genuine DB failure)
-        let corrupt = SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
-            ffi::Error::new(ffi::SQLITE_CORRUPT),
-            None,
-        ));
-        assert!(!is_sqlite_lock_contention(&corrupt));
-
-        // SQLITE_IOERR → NOT transient under our policy (could be
-        // transient in principle but not covered by this helper). Kept
-        // as-is so a future expansion to include IOERR_* codes is a
-        // deliberate change.
-        let ioerr = SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
-            ffi::Error::new(ffi::SQLITE_IOERR),
-            None,
-        ));
-        assert!(!is_sqlite_lock_contention(&ioerr));
-
-        // A non-DbError wallet variant is trivially not lock contention.
-        let block_conflict = SqliteClientError::BlockConflict(
-            zcash_protocol::consensus::BlockHeight::from_u32(2_500_000),
-        );
-        assert!(!is_sqlite_lock_contention(&block_conflict));
-    }
 
     #[test]
     fn commitment_tree_root_conflict_is_recognised() {
