@@ -1173,6 +1173,7 @@ mod tests {
     fn every_query_prepares_against_the_real_wallet_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("wallet.db");
+        std::fs::File::create(&db).unwrap();
         let db = db.to_str().unwrap();
         let seed = crate::keys::mnemonic_to_seed(&crate::keys::generate_mnemonic()).unwrap();
         let uuid = crate::account::init_db_and_create_account(

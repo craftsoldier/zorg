@@ -35,8 +35,9 @@ pub(crate) fn open_wallet_db_with_timeout(
     network: WalletNetwork,
     timeout: Duration,
 ) -> Result<WalletDatabase, String> {
-    let conn = rusqlite::Connection::open(db_path)
-        .map_err(|e| format!("Failed to open wallet DB: {e}"))?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| format!("Failed to open wallet DB: {e}"))?;
     configure_wallet_connection(&conn, timeout, true)?;
     Ok(WalletDb::from_connection(
         conn,
@@ -51,8 +52,9 @@ pub(crate) fn open_wallet_db_for_read_with_timeout(
     network: WalletNetwork,
     timeout: Duration,
 ) -> Result<WalletDatabase, String> {
-    let conn = rusqlite::Connection::open(db_path)
-        .map_err(|e| format!("Failed to open wallet DB: {e}"))?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| format!("Failed to open wallet DB: {e}"))?;
     configure_wallet_connection(&conn, timeout, false)?;
     Ok(WalletDb::from_connection(
         conn,
@@ -66,8 +68,9 @@ pub(crate) fn open_wallet_raw_conn_with_timeout(
     db_path: &str,
     timeout: Duration,
 ) -> Result<rusqlite::Connection, String> {
-    let conn = rusqlite::Connection::open(db_path)
-        .map_err(|e| format!("Failed to open wallet DB: {e}"))?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| format!("Failed to open wallet DB: {e}"))?;
     configure_wallet_connection(&conn, timeout, true)?;
     Ok(conn)
 }

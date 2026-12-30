@@ -6,7 +6,7 @@ pub(super) fn send_response_rejection_error(resp: &SendResponse) -> Option<Strin
     }
 
     Some(format!(
-        "Broadcast rejected: {} (code {})",
+        "Broadcast rejected: {:?} (code {})",
         resp.error_message, resp.error_code
     ))
 }
@@ -76,7 +76,7 @@ mod tests {
 
             assert_eq!(
                 send_response_rejection_error(&resp),
-                Some(format!("Broadcast rejected: {message} (code 18)")),
+                Some(format!("Broadcast rejected: {message:?} (code 18)")),
                 "{message}"
             );
         }

@@ -34,11 +34,11 @@ On first run, zorg helps you create an account or import a recovery phrase. With
 | **Send** | Enter a recipient, amount, and optional memo; review the fee before confirming. Press Tab at the amount to fill in the most you can send. |
 | **Receive** | Show or copy your receiving address, generate a new shielded address, or show your transparent address. |
 | **Transactions** | Browse up to 10 entries per page, move between pages with Left/Right or h/l, and open transaction details, where you can copy the txid. |
-| **Settings** | Switch accounts (press `r` to rename or `d` to delete the highlighted one), choose a server, export a viewing key, or show and copy your recovery phrase. |
+| **Settings** | Switch accounts (press `r` to rename or `d` to delete the highlighted one), choose a server, export a viewing key, or show your recovery phrase. |
 
 Press `b` on the home screen to hide or show balances, `s` for Settings, and `q` to quit. **Shield** appears when the account has enough transparent funds to offer shielding.
 
-Recovery words are displayed with numbers for readability. **Copy phrase** copies the plain words so they can be imported.
+Recovery words are displayed with numbers for readability. Leave the numbers out when you import them.
 
 ## Use commands
 

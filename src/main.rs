@@ -1467,25 +1467,14 @@ fn phrase(account: &zorg::account::Account) -> Result<zeroize::Zeroizing<String>
 fn show_recovery_phrase(account: &zorg::account::Account) -> Result<(), String> {
     let birthday = zorg::account::birthday_height(account)?;
     let mnemonic = touch_id(|| phrase(account))?;
-    let copy = ["Copy phrase".to_string()];
-    let mut status: Result<String, String> = Ok(String::new());
     terminal::clear()?;
-    loop {
-        print!(
-            "{}",
-            *terminal::recovery_phrase_text(&mnemonic, u64::from(birthday))
-        );
-        match &status {
-            Ok(message) => terminal::note(message),
-            Err(error) => terminal::failure(error),
-        }
-        let choice = terminal::menu_with_keys("Esc back", &copy, &mut 0, &[], &mut || {});
-        terminal::clear()?;
-        status = match choice? {
-            None => return Ok(()),
-            Some(_) => terminal::copy(&mnemonic).map(|()| "Copied.".into()),
-        };
-    }
+    println!(
+        "{}",
+        *terminal::recovery_phrase_text(&mnemonic, u64::from(birthday))
+    );
+    let left = terminal::wait_for("Esc back");
+    terminal::clear()?;
+    left
 }
 
 fn cmd_recovery(account: &zorg::account::Account) -> Result<(), String> {
@@ -1960,6 +1949,7 @@ mod tests {
         for name in ["Daily", "Savings", "Travel"] {
             let seed = zorg::keys::mnemonic_to_seed(&zorg::keys::generate_mnemonic()).unwrap();
             let db = root.path().join(format!("{name}.db"));
+            reserve_wallet_file(&db).unwrap();
             let created = zorg::account::init_db_and_create_account(
                 db.to_str().unwrap(),
                 WalletNetwork::Regtest,
