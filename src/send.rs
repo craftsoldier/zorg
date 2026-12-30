@@ -23,7 +23,7 @@ use zcash_client_backend::{
         WalletRead,
     },
     fees::{zip317::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy, StandardFeeRule},
-    proposal::{MaxTransactionSize, Proposal},
+    proposal::{MaxTransactionSize, Proposal, ProposalError},
     wallet::{LockOwner, OutputRef, OvkPolicy},
     zip321::{Payment, TransactionRequest},
 };
@@ -56,6 +56,10 @@ const SEND_PROPOSAL_LOCK_BLOCKS: u32 = 40;
 const SAPLING_FUNDS_NEEDED: &str =
     "This is a Sapling address, which can only be paid from Sapling \
      funds, and this account doesn't have enough of them. Ask for a unified address instead.";
+
+const TOO_MANY_NOTES: &str =
+    "This account's funds are in too many small notes to send that much at once. \
+     Try a smaller amount.";
 
 // ======================== Result Structs ========================
 
@@ -279,6 +283,10 @@ fn transfer_proposal(
         WalletError::InsufficientFunds { .. } => "Not enough spendable funds for this amount \
              and its fee. Pending funds can be sent once they confirm."
             .to_string(),
+        WalletError::Proposal(
+            ProposalError::TransactionTooLarge { .. }
+            | ProposalError::ShieldedActionLimitExceeded(_),
+        ) => TOO_MANY_NOTES.into(),
         e => format!("Propose: {e}"),
     })
 }
@@ -369,6 +377,10 @@ pub fn max_amount(account: &Account, to_address: &str) -> Result<u64, String> {
              confirm."
                 .to_string()
         }
+        WalletError::Proposal(
+            ProposalError::TransactionTooLarge { .. }
+            | ProposalError::ShieldedActionLimitExceeded(_),
+        ) => TOO_MANY_NOTES.into(),
         e => format!("Max amount: {e}"),
     })?;
     Ok(proposal
