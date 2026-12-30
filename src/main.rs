@@ -1533,6 +1533,12 @@ fn cmd_send(
 ) -> Result<(), String> {
     let net = account.network;
     let mut client = RUNTIME.block_on(sync::connect_endpoint(net, server))?;
+    // A transaction expires 120 blocks after the wallet's chain tip. Stopping at
+    // 40 behind leaves it time to be mined. Older blocks may still be unscanned.
+    let tip = RUNTIME.block_on(sync::chain_tip(&mut client))?;
+    if tip > sync::get_sync_progress(&account.db_path, net)?.chain_tip_height + 40 {
+        return Err("This account is behind the chain. Sync it, then try again.".into());
+    }
     let interactive = terminal::interactive();
     let unit = net.unit();
     let balance = zorg::history::get_wallet_balance(account)?.spendable;
@@ -1703,6 +1709,12 @@ fn cmd_send(
 fn cmd_shield(account: &zorg::account::Account, server: Option<&str>) -> Result<(), String> {
     let net = account.network;
     let mut client = RUNTIME.block_on(sync::connect_endpoint(net, server))?;
+    // A transaction expires 120 blocks after the wallet's chain tip. Stopping at
+    // 40 behind leaves it time to be mined. Older blocks may still be unscanned.
+    let tip = RUNTIME.block_on(sync::chain_tip(&mut client))?;
+    if tip > sync::get_sync_progress(&account.db_path, net)?.chain_tip_height + 40 {
+        return Err("This account is behind the chain. Sync it, then try again.".into());
+    }
     let interactive = terminal::interactive();
     let unit = net.unit();
     // The card and summary show an estimate, so nothing is locked while they wait.
