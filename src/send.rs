@@ -32,9 +32,7 @@ use zcash_keys::{
     keys::{transparent::TransparentKeyScope, UnifiedSpendingKey},
 };
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::{
-    consensus::BlockHeight, memo::MemoBytes, value::Zatoshis, PoolType, ShieldedPool,
-};
+use zcash_protocol::{memo::MemoBytes, value::Zatoshis, PoolType, ShieldedPool};
 
 use crate::account::{parse_account_uuid, Account};
 use crate::db::{open_readonly_conn, open_wallet_db, with_wallet_db_write_lock, WalletDatabase};
@@ -50,9 +48,6 @@ type TreeError =
 /// How long a proposal's inputs stay locked if zorg stops before building its
 /// transaction. Once the transaction is stored, its inputs are spent and unlocked.
 const SEND_PROPOSAL_LOCK_BLOCKS: u32 = 5;
-
-/// How long a transaction can still be mined, the default in ZIP 203.
-const TX_EXPIRY_BLOCKS: u32 = 40;
 
 const SAPLING_FUNDS_NEEDED: &str =
     "This is a Sapling address, which can only be paid from Sapling \
@@ -167,17 +162,6 @@ fn build_send_request(
     let payment = Payment::new(to.clone(), Some(value), memo_bytes, None, None, vec![])
         .map_err(|e| format!("Cannot create payment: {e}"))?;
     TransactionRequest::new(vec![payment]).map_err(|e| format!("{e:?}"))
-}
-
-pub(super) async fn live_send_expiry_height(
-    client: &mut crate::sync::LwdClient,
-    min_target: BlockHeight,
-) -> Result<BlockHeight, String> {
-    let tip = crate::sync::get_latest_block(client)
-        .await
-        .map_err(|e| format!("Get tip: {e}"))?;
-    let tip_h = BlockHeight::from_u32(u32::try_from(tip.height).unwrap_or(0));
-    Ok(std::cmp::max(tip_h, min_target) + TX_EXPIRY_BLOCKS)
 }
 
 /// Whether a payment to `to` is delivered as a Sapling output, which since NU8
@@ -393,10 +377,6 @@ async fn execute_stored<N: std::fmt::Display>(
 ) -> Result<ExecuteProposalResult, String> {
     let network = stored.network;
     let db_path = stored.db_path.as_str();
-    let min_target = BlockHeight::from(stored.proposal.min_target_height());
-    let live_expiry = live_send_expiry_height(client, min_target)
-        .await
-        .inspect_err(|_| release_inputs(&stored))?;
 
     let create_result = with_wallet_db_write_lock("send.execute", || {
         let mut db = open_wallet_db(db_path, network)?;
@@ -453,7 +433,7 @@ async fn execute_stored<N: std::fmt::Display>(
             &SpendingKeys::from_unified_spending_key(usk),
             OvkPolicy::Sender,
             &stored.proposal,
-            Some(live_expiry),
+            None,
         )
         .map_err(|e| format!("Create TX: {e}"))?;
         Ok::<_, String>(txids)
