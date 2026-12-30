@@ -34,7 +34,7 @@ pub(super) async fn refresh_utxos(
             .get_transparent_receivers(account_id, true, true)
             .map_err(|e| SyncError::db(format!("get_transparent_receivers: {e}")))?
             .into_keys()
-            .map(|addr| addr.encode(db.params()))
+            .filter_map(|receiver| Some(receiver.legacy()?.encode(db.params())))
             .collect();
 
         if addresses.is_empty() {

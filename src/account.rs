@@ -5,12 +5,12 @@ use std::{
 };
 
 use secrecy::{ExposeSecret, SecretVec};
-use transparent::keys::IncomingViewingKey;
 
 use zcash_client_backend::data_api::{
     chain::ChainState, Account as _, AccountBirthday, WalletRead, WalletWrite,
 };
 use zcash_client_sqlite::{wallet::init::init_wallet_db, AccountUuid};
+use zcash_keys::keys::transparent::IncomingViewingKey;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
 

@@ -129,10 +129,7 @@ pub(super) async fn run_enhancement(
                         Some(h) => h,
                         None => continue,
                     };
-                    let addr_str = zcash_keys::encoding::encode_transparent_address_p(
-                        &network,
-                        &req.address(),
-                    );
+                    let addr_str = req.lookup_address(&network).encode();
                     let start = u32::from(req.block_range_start()) as u64;
                     let end = u32::from(end_height) as u64;
 

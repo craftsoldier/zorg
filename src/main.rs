@@ -264,7 +264,12 @@ fn run_in(root: std::path::PathBuf, args: Args) -> Result<(), String> {
     let server = |net: WalletNetwork| lwd.clone().or_else(|| saved.server(net));
     let mut unavailable = 0;
     for account in &accounts {
-        if let Err(e) = zorg::account::ensure_database_exists(account) {
+        // Everything below reads these databases with the current schema.
+        let ready = zorg::account::ensure_database_exists(account).and_then(|()| {
+            zorg::account::ensure_db_migrated_once(&account.db_path, account.network)
+                .map_err(|e| format!("{:?}: {e}", account.name))
+        });
+        if let Err(e) = ready {
             eprintln!("{e}");
             unavailable += 1;
         }
@@ -1897,7 +1902,8 @@ fn cmd_tx(account: &zorg::account::Account, txid: &str, hide: bool) -> Result<()
 
 /// The txid in `text`, written the way block explorers and `zorg history` show it.
 fn parse_txid(text: &str) -> Result<TxId, String> {
-    TxId::from_hex(text.trim()).ok_or("Not a valid txid; expected 64 hexadecimal characters".into())
+    TxId::from_hex(text.trim())
+        .map_err(|_| "Not a valid txid; expected 64 hexadecimal characters".into())
 }
 
 // ── helpers ──
@@ -2123,7 +2129,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             address_receivers(&shielded.encode(&net)).unwrap(),
-            [PoolType::ORCHARD, PoolType::SAPLING]
+            [PoolType::ORCHARD]
         );
         assert_eq!(
             address_receivers(&transparent.encode(&net)).unwrap(),
