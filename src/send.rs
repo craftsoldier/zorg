@@ -169,14 +169,6 @@ fn build_send_request(
     TransactionRequest::new(vec![payment]).map_err(|e| format!("{e:?}"))
 }
 
-fn send_proposal_lock_expiry(min_target: BlockHeight) -> BlockHeight {
-    min_target + SEND_PROPOSAL_LOCK_BLOCKS
-}
-
-fn send_proposal_is_expired(min_target: BlockHeight, current: BlockHeight) -> bool {
-    current > send_proposal_lock_expiry(min_target)
-}
-
 pub(super) async fn live_send_expiry_height(
     client: &mut crate::sync::LwdClient,
     min_target: BlockHeight,
@@ -408,14 +400,6 @@ async fn execute_stored<N: std::fmt::Display>(
 
     let create_result = with_wallet_db_write_lock("send.execute", || {
         let mut db = open_wallet_db(db_path, network)?;
-        let (target_h, _) = db
-            .get_target_and_anchor_heights(ConfirmationsPolicy::default().trusted())
-            .map_err(|e| format!("Read heights: {e}"))?
-            .ok_or("Wallet must sync")?;
-        if send_proposal_is_expired(min_target, BlockHeight::from(target_h)) {
-            return Err("Proposal expired".into());
-        }
-
         let account = db
             .get_account(stored.account_id)
             .map_err(|e| format!("{e}"))?
