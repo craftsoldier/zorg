@@ -43,7 +43,7 @@ pub enum SyncError {
     /// `scan_cached_blocks` reported a `PrevHashMismatch` or
     /// `BlockHeightDiscontinuity` at `at_height`, meaning the wallet's
     /// stored chain state no longer agrees with the one lightwalletd is
-    /// serving. Recovery is to `truncate_to_height(at_height - REWIND_DISTANCE)`
+    /// serving. Recovery is to rewind to `at_height - REWIND_DISTANCE`
     /// and restart the scan loop from the rewound state.
     Continuity { at_height: u64, detail: String },
 
@@ -71,10 +71,6 @@ pub enum SyncError {
 
 /// Number of blocks the wallet rewinds past a detected reorg. Matches
 /// `CompactBlockProcessor.REWIND_DISTANCE` in zcash-android-wallet-sdk.
-///
-/// The actual rewind height may land earlier than `at_height - REWIND_DISTANCE`
-/// because `truncate_to_height` only accepts checkpoint boundaries; that's
-/// librustzcash's responsibility to enforce.
 pub(crate) const REWIND_DISTANCE: u64 = 10;
 
 /// Maximum number of reorg-triggered rewinds allowed inside a single
@@ -176,14 +172,14 @@ const SYNC_IN_PROGRESS_KEY: &str = "sync_in_progress";
 const LAST_COMPLETED_SYNC_AT_KEY: &str = "last_completed_sync_at";
 const WITNESS_CHECK_VERSION_KEY: &str = "witness_check_version";
 type SyncCompletionMeta = (Option<u64>, Option<bool>);
-fn batch_size_for_range(base_batch_size: u32, start: BlockHeight) -> u32 {
+fn batch_size_for_range(start: BlockHeight) -> u32 {
     let start = u32::from(start);
     if start >= SANDBLASTING_END {
-        base_batch_size
+        BATCH_SIZE
     } else if start >= SANDBLASTING_START {
         BATCH_SIZE_SANDBLASTING
     } else {
-        base_batch_size.min(SANDBLASTING_START - start)
+        BATCH_SIZE.min(SANDBLASTING_START - start)
     }
 }
 
@@ -193,7 +189,6 @@ fn chain_tip_exclusive_end(current_tip_height: u64) -> BlockHeight {
 }
 
 fn scannable_batch_end(
-    base_batch_size: u32,
     start: BlockHeight,
     range_end: BlockHeight,
     current_tip_height: u64,
@@ -203,39 +198,9 @@ fn scannable_batch_end(
         return None;
     }
 
-    let batch_size = batch_size_for_range(base_batch_size, start);
+    let batch_size = batch_size_for_range(start);
     let end = std::cmp::min(start + batch_size, available_end);
     Some((batch_size, end))
-}
-
-fn effective_base_batch_size(default_batch_size: u32) -> u32 {
-    #[cfg(debug_assertions)]
-    {
-        if let Ok(raw) = std::env::var("ZCASH_E2E_SYNC_BATCH_SIZE") {
-            if let Ok(parsed) = raw.parse::<u32>() {
-                if parsed > 0 {
-                    return parsed.min(default_batch_size);
-                }
-            }
-        }
-    }
-
-    default_batch_size
-}
-
-#[cfg(debug_assertions)]
-async fn maybe_sleep_for_e2e_sync_batch_delay() {
-    let Ok(raw) = std::env::var("ZCASH_E2E_SYNC_BATCH_DELAY_MS") else {
-        return;
-    };
-    let Ok(parsed) = raw.parse::<u64>() else {
-        return;
-    };
-    if parsed == 0 {
-        return;
-    }
-
-    tokio::time::sleep(std::time::Duration::from_millis(parsed.min(5_000))).await;
 }
 
 fn is_pending_scan_range(range: &ScanRange) -> bool {
@@ -683,9 +648,7 @@ async fn run_sync_impl(
     network: WalletNetwork,
     tick: &(impl Fn() + Send + Sync),
 ) -> Result<(), SyncError> {
-    let default_batch_size = BATCH_SIZE;
-    let base_batch_size = effective_base_batch_size(default_batch_size);
-    log::info!("sync: starting (base_batch={})", base_batch_size);
+    log::info!("sync: starting");
 
     // Persist the active session before any new sync work begins. A crash, or
     // the process being killed or replaced mid-sync, cannot leave the previous
@@ -838,8 +801,7 @@ async fn run_sync_impl(
         // order of magnitude more outputs than normal blocks,
         // making scan_cached_blocks much slower per block and
         // using more memory.
-        let Some((batch_size, end)) =
-            scannable_batch_end(base_batch_size, start, range_end, current_tip_height)
+        let Some((batch_size, end)) = scannable_batch_end(start, range_end, current_tip_height)
         else {
             log::info!(
                 "sync: pending range {} starts after current tip {}, waiting for tip advance",
@@ -919,8 +881,7 @@ async fn run_sync_impl(
             let pf_start = end;
             // Recompute batch_size for the prefetch range in case
             // it crosses a sandblasting boundary differently.
-            if let Some((_, pf_end)) =
-                scannable_batch_end(base_batch_size, pf_start, range_end, current_tip_height)
+            if let Some((_, pf_end)) = scannable_batch_end(pf_start, range_end, current_tip_height)
             {
                 let mut pf_client = client.clone();
                 let mut task = tokio::task::JoinSet::new();
@@ -992,8 +953,7 @@ async fn run_sync_impl(
         });
 
         // Handle the scan result. On a reorg we rewind the wallet to
-        // `at_height - REWIND_DISTANCE` (bounded by `truncate_to_height`'s
-        // nearest checkpoint) and restart the scan loop. librustzcash's
+        // `at_height - REWIND_DISTANCE` and restart the scan loop. librustzcash's
         // `suggest_scan_ranges` produces a fresh range list after the
         // truncate, so a `continue` is enough — no manual bookkeeping.
         //
@@ -1139,8 +1099,6 @@ async fn run_sync_impl(
         let remaining = pending_scan_blocks(&post_scan_ranges);
         log::info!("sync: {} blocks remaining", remaining);
         tick();
-        #[cfg(debug_assertions)]
-        maybe_sleep_for_e2e_sync_batch_delay().await;
     }
 
     let (final_scanned_height, final_tip_height) =
