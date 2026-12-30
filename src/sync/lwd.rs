@@ -334,6 +334,10 @@ async fn fetch_subtree_roots<N>(
 
     let mut roots = Vec::new();
     while let Some(root) = next_stream_message(&mut stream, &format!("{label} stream")).await? {
+        // A note commitment tree has at most 2^16 subtrees.
+        if roots.len() == 1 << 16 {
+            return Err(SyncError::parse(format!("too many {label}")));
+        }
         let bytes: [u8; 32] = root.root_hash.as_slice().try_into().map_err(|_| {
             SyncError::parse(format!(
                 "{name} subtree root: expected 32 bytes, got {}",
@@ -482,9 +486,13 @@ async fn download_blocks_once(
     )
     .await?;
 
+    let expected = (u32::from(end) - u32::from(start) + 1) as usize;
     let mut blocks = Vec::new();
     loop {
         match tokio::time::timeout(LIGHTWALLETD_STREAM_IDLE_TIMEOUT, stream.message()).await {
+            Ok(Ok(Some(_))) if blocks.len() == expected => {
+                return Err(Status::internal("server sent more blocks than requested"))
+            }
             Ok(Ok(Some(block))) => blocks.push(block),
             Ok(Ok(None)) => break,
             Ok(Err(status)) => return Err(status),
