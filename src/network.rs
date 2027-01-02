@@ -53,8 +53,12 @@ impl WalletNetwork {
                 "https://na.zec.rocks:443",
                 "https://ap.zec.rocks:443",
                 "https://sa.zec.rocks:443",
+                "https://rpc.fastz.cash:443",
             ],
-            Self::Test => &["https://testnet.zec.rocks:443"],
+            Self::Test => &[
+                "https://testnet.zec.rocks:443",
+                "https://testnet.fastz.cash:443",
+            ],
             Self::Regtest => &["http://localhost:9067"],
         }
     }
